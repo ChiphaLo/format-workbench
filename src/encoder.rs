@@ -566,6 +566,10 @@ fn audio_codec(a: &mut Vec<OsString>, s: &Settings) {
     }
     if s.audio_sample_rate > 0 {
         pair(a, "-ar", s.audio_sample_rate);
+    } else if s.normalize_audio {
+        // loudnorm upsamples to 192 kHz; pin a normal rate. This must be an output option:
+        // placed before a later `-i` (external subtitle) it would be parsed as an input option.
+        pair(a, "-ar", 48000);
     }
     if s.audio_channels > 0 {
         pair(a, "-ac", s.audio_channels);
@@ -661,9 +665,6 @@ fn finish(
             if s.effective_audio_codec() == "copy" {
                 maps.push(reference.clone());
             } else {
-                if s.audio_sample_rate == 0 && s.normalize_audio {
-                    pair(&mut source.args, "-ar", 48000);
-                }
                 let mut f = audio_filters(s, source.trim, duration);
                 if f.is_empty() {
                     f.push("anull".into());
@@ -929,6 +930,35 @@ mod tests {
             .unwrap(),
         );
         assert!(!a.contains("[0:a:1]"));
+    }
+    #[test]
+    fn loudnorm_rate_is_an_output_option_with_external_subtitles() {
+        let s = Settings {
+            format: "mkv".into(),
+            normalize_audio: true,
+            subtitle_mode: "copy".into(),
+            subtitle_path: "sub.srt".into(),
+            ..Default::default()
+        };
+        let a = build(
+            Path::new("in.mp4"),
+            Path::new("out.mkv"),
+            &s,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let last_input = a.iter().rposition(|v| v == "-i").unwrap();
+        let rate = a
+            .windows(2)
+            .position(|p| p == [OsString::from("-ar"), OsString::from("48000")])
+            .expect("loudnorm output must pin 48 kHz");
+        assert!(
+            rate > last_input,
+            "-ar must not be applied to the subtitle input"
+        );
+        assert_eq!(a.iter().filter(|v| *v == "-ar").count(), 1);
     }
     #[test]
     fn subtitle_path_is_filter_escaped() {

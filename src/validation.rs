@@ -401,7 +401,7 @@ pub fn run() -> Result<()> {
     );
     let s = Settings {
         subtitle_mode: "copy".into(),
-        subtitle_path: sub,
+        subtitle_path: sub.clone(),
         metadata_title: "自定义标题".into(),
         metadata_author: "Format Workbench".into(),
         metadata_comment: "verified".into(),
@@ -422,6 +422,27 @@ pub fn run() -> Result<()> {
         "missing title"
     );
     println!("PASS subtitle track + metadata readback");
+    let s = Settings {
+        format: "mkv".into(),
+        subtitle_mode: "copy".into(),
+        subtitle_path: sub,
+        normalize_audio: true,
+        ..output_settings(&root, "subtitle-loudnorm")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let json = json_probe(&tools, &p)?;
+    let streams = json["streams"].as_array().unwrap();
+    ensure!(
+        streams.iter().any(|s| s["codec_type"] == "subtitle"),
+        "missing muxed subtitle with loudness normalization"
+    );
+    ensure!(
+        streams
+            .iter()
+            .any(|s| s["codec_type"] == "audio" && s["sample_rate"] == "48000"),
+        "loudness normalization should output 48000 Hz"
+    );
+    println!("PASS external subtitle track + loudness normalization at 48000 Hz");
     let multitrack = root.join("two audio tracks.mkv");
     let path = source.to_string_lossy().to_string();
     generate(
