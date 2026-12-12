@@ -1,0 +1,647 @@
+use crate::{
+    core::{self, Event, MediaInfo, Tools},
+    encoder::{self, Group},
+    settings::Settings,
+};
+use anyhow::{Context, Result, bail};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Operation {
+    Convert,
+    Join,
+    Mux,
+    Mix,
+    SplitTime(f64),
+    SplitCount(u32),
+}
+
+pub fn run(
+    tools: Tools,
+    jobs: Vec<(usize, PathBuf, Settings)>,
+    operation: Operation,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Event>,
+) {
+    if matches!(operation, Operation::Join | Operation::Mux | Operation::Mix) {
+        let ids = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
+        match group(&tools, &jobs, operation, &cancel, &tx) {
+            Ok(Some(p)) => {
+                for id in ids {
+                    let _ = tx.send(Event::Done(id, p.clone()));
+                }
+            }
+            Ok(None) => {
+                for id in ids {
+                    let _ = tx.send(Event::Cancelled(id));
+                }
+            }
+            Err(e) => {
+                for id in ids {
+                    let _ = tx.send(Event::Failed(id, format!("{e:#}")));
+                }
+            }
+        }
+    } else {
+        for (id, path, s) in jobs {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let result = match operation {
+                Operation::SplitTime(_) | Operation::SplitCount(_) => {
+                    split(&tools, id, &path, &s, operation, &cancel, &tx)
+                }
+                _ => convert(&tools, id, &path, &s, &cancel, &tx, 0., 1., "converted")
+                    .map(|p| p.map(|p| vec![p])),
+            };
+            match result {
+                Ok(Some(mut paths)) if paths.len() == 1 => {
+                    let _ = tx.send(Event::Done(id, paths.remove(0)));
+                }
+                Ok(Some(paths)) => {
+                    let _ = tx.send(Event::DoneMany(id, paths));
+                }
+                Ok(None) => {
+                    let _ = tx.send(Event::Cancelled(id));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Failed(id, format!("{e:#}")));
+                }
+            }
+        }
+    }
+    let _ = tx.send(Event::Finished);
+}
+// Only delete the unique directory created by this job; completed user outputs live outside it.
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(out: &Path, id: usize) -> Result<Self> {
+        fs::create_dir_all(out).context("无法创建输出文件夹")?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let p = out.join(format!(".fw-{}-{stamp}-{id}", std::process::id()));
+        fs::create_dir(&p)?;
+        Ok(Self(p))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn normalized(p: &Path) -> Result<PathBuf> {
+    let p = std::path::absolute(p)?;
+    if let Some(s) = p.to_str() {
+        if let Some(s) = s.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(s));
+        }
+    }
+    Ok(p)
+}
+fn prepared(s: &Settings) -> Result<Settings> {
+    let mut s = s.clone();
+    s.validate()?;
+    s.output_dir = normalized(&s.output_dir)?;
+    // Inactive attachments must not block an unrelated audio conversion or a disabled subtitle mode.
+    let visual = s.video() || s.image();
+    let subtitle_active = visual && s.subtitle_mode != "none";
+    for (active, path) in [
+        (subtitle_active, &mut s.subtitle_path),
+        (visual, &mut s.watermark_path),
+    ] {
+        if active && !path.as_os_str().is_empty() {
+            if !path.is_file() {
+                bail!("附加字幕或水印文件不存在：{}", path.display());
+            }
+            *path = normalized(path)?;
+        }
+    }
+    Ok(s)
+}
+fn check(tools: &Tools, s: &Settings, info: &MediaInfo) -> Result<()> {
+    s.validate()?;
+    if s.audio() && !info.audio {
+        bail!("源文件不包含音轨");
+    }
+    if !s.audio() && !info.video {
+        bail!("源文件不包含视频或图像");
+    }
+    if info.duration > 0. && s.start >= info.duration {
+        bail!("开始时间超出媒体时长");
+    }
+    if !s.audio()
+        && s.crop_width > 0
+        && (s.crop_x as u64 + s.crop_width as u64 > info.width
+            || s.crop_y as u64 + s.crop_height as u64 > info.height)
+    {
+        bail!("裁切矩形超出源画面 {}×{}", info.width, info.height);
+    }
+    if s.video() {
+        tools.ensure_encoder(s.effective_video_codec())?;
+    }
+    if (s.audio() || s.video() && !s.disable_audio && info.audio)
+        && s.effective_audio_codec() != "copy"
+    {
+        tools.ensure_encoder(s.effective_audio_codec())?;
+    }
+    Ok(())
+}
+fn process(
+    tools: &Tools,
+    ids: &[usize],
+    args: Vec<OsString>,
+    cwd: &Path,
+    duration: f64,
+    offset: f32,
+    span: f32,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Event>,
+) -> Result<bool> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let mut child = core::hidden(&tools.ffmpeg)
+        .args(&args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("无法启动 FFmpeg")?;
+    let stdout = child.stdout.take().context("进度管道无效")?;
+    let stderr = child.stderr.take().context("日志管道无效")?;
+    let ptx = tx.clone();
+    let ids = ids.to_vec();
+    let progress = thread::spawn(move || {
+        for line in BufReader::new(stdout)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if let Some(v) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                if duration > 0. {
+                    let p = (v / 1e6 / duration).clamp(0., 0.995) as f32;
+                    for id in &ids {
+                        let _ = ptx.send(Event::Progress(*id, offset + p * span));
+                    }
+                }
+            }
+        }
+    });
+    let errors = thread::spawn(move || {
+        let mut data = Vec::new();
+        let mut r = stderr;
+        let mut b = [0; 4096];
+        while let Ok(n) = r.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&b[..n]);
+            if data.len() > 16384 {
+                data.drain(..data.len() - 16384);
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    });
+    let mut cancelled = false;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = progress.join();
+                let _ = errors.join();
+                return Err(e.into());
+            }
+        }
+    };
+    let _ = progress.join();
+    let error = errors.join().unwrap_or_default();
+    if cancelled {
+        return Ok(false);
+    }
+    if !status.success() {
+        bail!(
+            "FFmpeg 转换失败：{}\n参数：{}",
+            if error.trim().is_empty() {
+                status.to_string()
+            } else {
+                error.trim().into()
+            },
+            encoder::preview(&args)
+        );
+    }
+    Ok(true)
+}
+fn expected_video(c: &str) -> &str {
+    match c {
+        "libx264" | "h264_nvenc" | "h264_qsv" | "h264_amf" => "h264",
+        "libx265" | "hevc_nvenc" | "hevc_qsv" | "hevc_amf" => "hevc",
+        "libvpx-vp9" => "vp9",
+        "libvpx" => "vp8",
+        "libaom-av1" | "libsvtav1" | "av1_nvenc" | "av1_qsv" | "av1_amf" => "av1",
+        "libtheora" => "theora",
+        "flv" => "flv1",
+        _ => c,
+    }
+}
+fn expected_audio(c: &str) -> &str {
+    match c {
+        "libmp3lame" => "mp3",
+        "libopus" => "opus",
+        "libvorbis" => "vorbis",
+        _ => c,
+    }
+}
+fn verify(tools: &Tools, path: &Path, s: &Settings, input: &MediaInfo) -> Result<()> {
+    let out = tools.probe(path).context("输出媒体探测失败")?;
+    if out.size == 0 {
+        bail!("输出文件为空");
+    }
+    if !s.audio() {
+        if !out.video {
+            bail!("输出文件没有视频或图像");
+        }
+        if s.video()
+            && s.effective_video_codec() != "copy"
+            && out.video_codec != expected_video(s.effective_video_codec())
+        {
+            bail!(
+                "输出编码 {} 与所选 {} 不符",
+                out.video_codec,
+                s.effective_video_codec()
+            );
+        }
+        if s.width.is_some_and(|w| out.width != w as u64)
+            || s.height.is_some_and(|h| out.height != h as u64)
+        {
+            bail!("输出尺寸 {}×{} 与自定义宽高不符", out.width, out.height);
+        }
+        if s.video() || s.format == "gif" {
+            if let Some(fps) = s.frame_rate {
+                if (out.frame_rate - fps).abs() > 0.02 {
+                    bail!("输出帧率 {:.4} 与所选 {:.4} 不符", out.frame_rate, fps);
+                }
+            }
+        }
+    }
+    if s.audio() || s.video() && !s.disable_audio && input.audio {
+        if !out.audio {
+            bail!("输出文件没有音轨");
+        }
+        if s.effective_audio_codec() != "copy"
+            && out.audio_codec != expected_audio(s.effective_audio_codec())
+        {
+            bail!(
+                "输出音频编码 {} 与所选 {} 不符",
+                out.audio_codec,
+                s.effective_audio_codec()
+            );
+        }
+        if s.audio_sample_rate > 0 && out.sample_rate != s.audio_sample_rate {
+            bail!(
+                "输出采样率 {} 与设置 {} 不符",
+                out.sample_rate,
+                s.audio_sample_rate
+            );
+        }
+        if s.audio_channels > 0 && out.channels != s.audio_channels {
+            bail!(
+                "输出声道数 {} 与设置 {} 不符",
+                out.channels,
+                s.audio_channels
+            );
+        }
+    }
+    if s.video() && s.disable_audio && out.audio {
+        bail!("输出不应包含音轨");
+    }
+    Ok(())
+}
+fn publish(temp: &Path, input: &Path, s: &Settings, tag: &str) -> Result<PathBuf> {
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    for n in 0..10000 {
+        let name = if n == 0 {
+            format!("{stem}_{tag}.{}", s.format)
+        } else {
+            format!("{stem}_{tag}_{n}.{}", s.format)
+        };
+        let p = s.output_dir.join(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                let copy = fs::File::open(temp).and_then(|mut src| std::io::copy(&mut src, &mut f));
+                drop(f);
+                if let Err(e) = copy {
+                    let _ = fs::remove_file(&p);
+                    return Err(e.into());
+                }
+                return Ok(p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("没有可用的输出文件名")
+}
+fn render(
+    tools: &Tools,
+    ids: &[usize],
+    s: &Settings,
+    scratch: &Scratch,
+    duration: f64,
+    offset: f32,
+    span: f32,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Event>,
+    build: impl Fn(&Path, Option<u8>) -> Result<Vec<OsString>>,
+) -> Result<Option<PathBuf>> {
+    let temp = scratch.0.join(format!("output.{}", s.format));
+    if s.two_pass && s.video() {
+        let _ = tx.send(Event::Phase("第一遍：分析画面".into()));
+        if !process(
+            tools,
+            ids,
+            build(&temp, Some(1))?,
+            &scratch.0,
+            duration,
+            offset,
+            span / 2.,
+            cancel,
+            tx,
+        )? {
+            return Ok(None);
+        }
+        let _ = tx.send(Event::Phase("第二遍：按目标码率编码".into()));
+        if !process(
+            tools,
+            ids,
+            build(&temp, Some(2))?,
+            &scratch.0,
+            duration,
+            offset + span / 2.,
+            span / 2.,
+            cancel,
+            tx,
+        )? {
+            return Ok(None);
+        }
+    } else if !process(
+        tools,
+        ids,
+        build(&temp, None)?,
+        &scratch.0,
+        duration,
+        offset,
+        span,
+        cancel,
+        tx,
+    )? {
+        return Ok(None);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(temp))
+}
+fn convert(
+    tools: &Tools,
+    id: usize,
+    path: &Path,
+    settings: &Settings,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Event>,
+    offset: f32,
+    span: f32,
+    tag: &str,
+) -> Result<Option<PathBuf>> {
+    let s = prepared(settings)?;
+    let input = normalized(path)?;
+    let info = tools.probe(&input)?;
+    check(tools, &s, &info)?;
+    let _ = tx.send(Event::Started(id, info.clone()));
+    let scratch = Scratch::new(&s.output_dir, id)?;
+    let duration = (s.end.unwrap_or(info.duration).min(if info.duration > 0. {
+        info.duration
+    } else {
+        f64::MAX
+    }) - s.start)
+        .max(0.)
+        / s.speed;
+    let result = render(
+        tools,
+        &[id],
+        &s,
+        &scratch,
+        duration,
+        offset,
+        span,
+        cancel,
+        tx,
+        |out, pass| encoder::build(&input, out, &s, Some(&info), pass, Some(Path::new("pass"))),
+    )?;
+    let Some(temp) = result else {
+        return Ok(None);
+    };
+    verify(tools, &temp, &s, &info)?;
+    Ok(Some(publish(&temp, &input, &s, tag)?))
+}
+fn split(
+    tools: &Tools,
+    id: usize,
+    path: &Path,
+    s: &Settings,
+    operation: Operation,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Event>,
+) -> Result<Option<Vec<PathBuf>>> {
+    if s.image() {
+        bail!("分割需要视频或音频输出格式");
+    }
+    if s.video() && s.effective_video_codec() == "copy" || s.effective_audio_codec() == "copy" {
+        bail!("精确分割需要重新编码；流复制受关键帧限制，不适用于此模式");
+    }
+    let info = tools.probe(path)?;
+    if info.duration <= 0. {
+        bail!("无法确定源时长，不能分割");
+    }
+    let start = s.start;
+    let end = s.end.unwrap_or(info.duration).min(info.duration);
+    let length = end - start;
+    if length <= 0. {
+        bail!("分割区间无效");
+    }
+    let count = match operation {
+        Operation::SplitCount(count) if (2..=1000).contains(&count) => count,
+        Operation::SplitTime(seconds) if seconds.is_finite() && seconds >= 0.1 => {
+            ((length / seconds).ceil() as u32).max(1)
+        }
+        _ => bail!("分割时长至少 0.1 秒，分割份数范围 2–1000"),
+    };
+    if count > 1000 {
+        bail!("单次最多分割 1000 份");
+    }
+    let step = match operation {
+        Operation::SplitTime(seconds) => seconds,
+        _ => length / count as f64,
+    };
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let mut part = s.clone();
+        part.start = start + i as f64 * step;
+        part.end = Some((part.start + step).min(end));
+        let _ = tx.send(Event::Phase(format!("分割：第 {} / {count} 段", i + 1)));
+        let result = convert(
+            tools,
+            id,
+            path,
+            &part,
+            cancel,
+            tx,
+            i as f32 / count as f32,
+            1. / count as f32,
+            &format!("part{:03}", i + 1),
+        );
+        match result {
+            Ok(Some(p)) => paths.push(p),
+            Ok(None) => {
+                if !paths.is_empty() {
+                    let _ = tx.send(Event::DoneMany(id, paths));
+                }
+                return Ok(None);
+            }
+            Err(e) => {
+                if !paths.is_empty() {
+                    let _ = tx.send(Event::DoneMany(id, paths));
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(Some(paths))
+}
+fn group(
+    tools: &Tools,
+    jobs: &[(usize, PathBuf, Settings)],
+    op: Operation,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Event>,
+) -> Result<Option<PathBuf>> {
+    if jobs.len() < 2 {
+        bail!("拼接、混流和混音至少需要两个待处理文件");
+    }
+    let s = prepared(&jobs[0].2)?;
+    let paths = jobs
+        .iter()
+        .map(|j| normalized(&j.1))
+        .collect::<Result<Vec<_>>>()?;
+    let infos = paths
+        .iter()
+        .map(|p| tools.probe(p))
+        .collect::<Result<Vec<_>>>()?;
+    let group = match op {
+        Operation::Join => Group::Join,
+        Operation::Mux => Group::Mux,
+        _ => Group::Mix,
+    };
+    let base_duration = match group {
+        Group::Join => infos.iter().map(|i| i.duration).sum(),
+        Group::Mux => infos
+            .iter()
+            .map(|i| i.duration)
+            .fold(f64::INFINITY, f64::min),
+        Group::Mix => infos.iter().map(|i| i.duration).fold(0., f64::max),
+    };
+    let mut combined = infos[0].clone();
+    combined.duration = base_duration;
+    combined.audio = infos.iter().any(|i| i.audio);
+    check(tools, &s, &combined)?;
+    for (job, info) in jobs.iter().zip(&infos) {
+        let _ = tx.send(Event::Started(job.0, info.clone()));
+    }
+    let ids = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
+    let scratch = Scratch::new(&s.output_dir, ids[0])?;
+    let duration = (s.end.unwrap_or(base_duration).min(base_duration) - s.start) / s.speed;
+    let result = render(
+        tools,
+        &ids,
+        &s,
+        &scratch,
+        duration,
+        0.,
+        1.,
+        cancel,
+        tx,
+        |out, pass| {
+            encoder::build_group(
+                &paths,
+                &infos,
+                group,
+                out,
+                &s,
+                pass,
+                Some(Path::new("pass")),
+            )
+        },
+    )?;
+    let Some(temp) = result else {
+        return Ok(None);
+    };
+    verify(tools, &temp, &s, &combined)?;
+    Ok(Some(publish(
+        &temp,
+        &paths[0],
+        &s,
+        match group {
+            Group::Join => "joined",
+            Group::Mux => "muxed",
+            Group::Mix => "mixed",
+        },
+    )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ignores_inactive_attachments() {
+        let missing = PathBuf::from("__nonexistent_format_workbench_asset_9e03.png");
+        let s = Settings {
+            format: "wav".into(),
+            subtitle_mode: "burn".into(),
+            subtitle_path: missing.clone(),
+            watermark_path: missing.clone(),
+            ..Default::default()
+        };
+        assert!(prepared(&s).is_ok());
+        let s = Settings {
+            subtitle_path: missing.clone(),
+            ..Default::default()
+        };
+        assert!(prepared(&s).is_ok());
+        let s = Settings {
+            watermark_path: missing,
+            ..Default::default()
+        };
+        assert!(prepared(&s).is_err());
+    }
+}

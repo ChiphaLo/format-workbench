@@ -1,0 +1,620 @@
+//! Release self-test: executes the same queue engine as the GUI, then probes real outputs.
+use crate::{
+    core::{self, Event, Tools},
+    settings::{FORMATS, Settings},
+    workflow::{self, Operation},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+fn generate(tools: &Tools, args: &[&str], path: &Path) -> Result<()> {
+    let out = core::hidden(&tools.ffmpeg)
+        .args(["-hide_banner", "-v", "error", "-n"])
+        .args(args)
+        .arg(path)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "fixture {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+fn run_case(
+    tools: &Tools,
+    paths: &[PathBuf],
+    s: Settings,
+    operation: Operation,
+) -> Result<Vec<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    workflow::run(
+        tools.clone(),
+        paths
+            .iter()
+            .enumerate()
+            .map(|(id, p)| (id, p.clone(), s.clone()))
+            .collect(),
+        operation,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let mut outputs = Vec::new();
+    for event in rx {
+        match event {
+            Event::Done(_, p) => {
+                if !outputs.contains(&p) {
+                    outputs.push(p);
+                }
+            }
+            Event::DoneMany(_, p) => outputs.extend(p),
+            Event::Failed(_, e) => bail!("{e}"),
+            _ => {}
+        }
+    }
+    ensure!(!outputs.is_empty(), "no output was published");
+    Ok(outputs)
+}
+fn json_probe(tools: &Tools, p: &Path) -> Result<serde_json::Value> {
+    let output = core::hidden(&tools.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .arg(p)
+        .output()?;
+    ensure!(output.status.success(), "probe failed");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+fn output_settings(root: &Path, case: &str) -> Settings {
+    Settings {
+        output_dir: root.join(case),
+        ..Default::default()
+    }
+}
+pub fn run() -> Result<()> {
+    let tools = Tools::discover().context("FFmpeg / ffprobe missing")?;
+    let root = std::env::var_os("FW_TEST_DIR")
+        .map(PathBuf::from)
+        .context("Set FW_TEST_DIR to a NEW empty test directory")?;
+    std::fs::create_dir_all(&root)?;
+    ensure!(
+        std::fs::read_dir(&root)?.next().is_none(),
+        "FW_TEST_DIR must be empty"
+    );
+    let root = std::path::absolute(root)?;
+    println!(
+        "Format Workbench {} self-test\nFFmpeg: {}\nOutputs: {}",
+        env!("CARGO_PKG_VERSION"),
+        tools.ffmpeg.display(),
+        root.display()
+    );
+    let source = root.join("中文 sample & input.mp4");
+    generate(
+        &tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ],
+        &source,
+    )?;
+    let other = root.join("第二个 30fps.mp4");
+    generate(
+        &tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-t",
+            "1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ],
+        &other,
+    )?;
+    let silent = root.join("无音轨.mp4");
+    generate(
+        &tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=240x160:rate=25",
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+            "-an",
+        ],
+        &silent,
+    )?;
+    let inputs = vec![source.clone()];
+    for format in FORMATS {
+        let mut s = output_settings(&root, "formats");
+        s.set_format(format);
+        s.start = 0.25;
+        s.end = Some(1.5);
+        let p = run_case(&tools, &inputs, s, Operation::Convert)
+            .with_context(|| format!("format {format}"))?
+            .remove(0);
+        let info = tools.probe(&p)?;
+        ensure!(info.size > 0, "empty {format}");
+        println!(
+            "PASS format {format}: {} bytes, video={}, audio={}",
+            info.size, info.video_codec, info.audio_codec
+        );
+    }
+    let s = Settings {
+        width: Some(854),
+        height: Some(480),
+        video_codec: "libx265".into(),
+        video_rate_mode: "abr".into(),
+        video_bitrate: 2371,
+        crf: u8::MAX, // Deliberately invalid for quality mode: ABR must not depend on it.
+        frame_rate: Some(25.),
+        preset: "fast".into(),
+        bitrate: 157,
+        audio_sample_rate: 48000,
+        audio_channels: 2,
+        ..output_settings(&root, "custom-hevc")
+    };
+    let p = run_case(&tools, &inputs, s.clone(), Operation::Convert)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        info.width == 854
+            && info.height == 480
+            && info.video_codec == "hevc"
+            && (info.frame_rate - 25.).abs() < 0.01
+            && info.sample_rate == 48000
+            && info.channels == 2,
+        "custom settings did not reach output: {info:?}"
+    );
+    println!(
+        "PASS custom HEVC: 854x480, 25 fps, AAC 48000 Hz stereo; requested video=2371k audio=157k"
+    );
+    let cbr = Settings {
+        video_rate_mode: "cbr".into(),
+        video_bitrate: 512,
+        crf: u8::MAX,
+        bitrate: 157,
+        ..output_settings(&root, "cbr")
+    };
+    let p = run_case(&tools, &inputs, cbr, Operation::Convert)?.remove(0);
+    let v = json_probe(&tools, &p)?;
+    let actual = v["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .and_then(|s| s["bit_rate"].as_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        .context("CBR bitrate missing from probe")?;
+    ensure!(
+        (350000..=650000).contains(&actual),
+        "CBR actual bitrate {actual}"
+    );
+    println!("PASS CBR requested 512000 bit/s, measured {actual} bit/s");
+    if std::env::var_os("FW_TEST_NVENC").is_some() {
+        for codec in ["h264_nvenc", "hevc_nvenc"] {
+            for mode in ["crf", "abr", "cbr"] {
+                let s = Settings {
+                    video_codec: codec.into(),
+                    preset: "p4".into(),
+                    video_rate_mode: mode.into(),
+                    video_bitrate: 512,
+                    crf: if mode == "crf" { 23 } else { u8::MAX },
+                    ..output_settings(&root, &format!("{codec}-{mode}"))
+                };
+                let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+                println!(
+                    "PASS hardware {codec} {mode}: {}",
+                    tools.probe(&p)?.video_codec
+                );
+            }
+        }
+    }
+    let serialized = serde_json::to_vec_pretty(&s)?;
+    std::fs::write(root.join("custom-settings.json"), &serialized)?;
+    let loaded: Settings = serde_json::from_slice(&serialized)?;
+    ensure!(
+        loaded.width == Some(854) && loaded.video_bitrate == 2371,
+        "settings roundtrip"
+    );
+    println!("PASS settings JSON roundtrip");
+    for (codec, format) in [
+        ("libx264", "mp4"),
+        ("libx265", "mp4"),
+        ("libvpx-vp9", "webm"),
+    ] {
+        let s = Settings {
+            format: format.into(),
+            width: Some(426),
+            height: Some(240),
+            video_codec: codec.into(),
+            video_rate_mode: "abr".into(),
+            video_bitrate: 371,
+            two_pass: true,
+            frame_rate: Some(30000. / 1001.),
+            audio_sample_rate: 48000,
+            audio_channels: 1,
+            ..output_settings(&root, &format!("two-pass-{codec}"))
+        };
+        let p = run_case(&tools, &inputs, s, Operation::Convert)
+            .with_context(|| format!("two pass {codec}"))?
+            .remove(0);
+        let info = tools.probe(&p)?;
+        ensure!(
+            (info.frame_rate - 30000. / 1001.).abs() < 0.02 && info.channels == 1,
+            "two pass actual stream {info:?}"
+        );
+        ensure!(
+            std::fs::read_dir(p.parent().unwrap())?.count() == 1,
+            "pass logs leaked"
+        );
+        println!("PASS real two-pass {codec}, 426x240 @ 30000/1001, 371k target, pass log cleanup");
+    }
+    let s = Settings {
+        start: 0.25,
+        end: Some(1.5),
+        speed: 2.,
+        ..output_settings(&root, "speed")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        (0.55..=0.85).contains(&info.duration),
+        "speed duration {}",
+        info.duration
+    );
+    println!("PASS trim + 2x playback: {:.3}s", info.duration);
+    let s = Settings {
+        rotation: 90,
+        ..output_settings(&root, "rotation")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        info.width == 180 && info.height == 320,
+        "rotation dimensions"
+    );
+    println!("PASS rotation 90: 180x320");
+    let s = Settings {
+        format: "wav".into(),
+        audio_sample_rate: 16000,
+        audio_channels: 1,
+        volume: 0.5,
+        audio_denoise: true,
+        audio_fade_in: 0.1,
+        audio_fade_out: 0.2,
+        normalize_audio: true,
+        ..output_settings(&root, "audio-filters")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        info.sample_rate == 16000 && info.channels == 1,
+        "audio parameters"
+    );
+    println!("PASS audio filters, 16000 Hz mono PCM");
+    let s = Settings {
+        width: Some(256),
+        height: Some(256),
+        scale_mode: "fill".into(),
+        crop_width: 280,
+        crop_height: 160,
+        crop_x: 20,
+        crop_y: 10,
+        deinterlace: true,
+        video_denoise: true,
+        sharpen: true,
+        brightness: 0.03,
+        contrast: 1.1,
+        saturation: 0.8,
+        video_fade_in: 0.1,
+        video_fade_out: 0.2,
+        reverse: true,
+        ..output_settings(&root, "video-filters")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(info.width == 256 && info.height == 256, "video filters");
+    println!("PASS crop + fill + picture filters + fades + reverse");
+    let assets = root.join("字幕 & [] assets");
+    std::fs::create_dir(&assets)?;
+    let sub = assets.join("quote' ,; test.srt");
+    std::fs::write(
+        &sub,
+        "1\n00:00:00,000 --> 00:00:01,800\n独立重建 Subtitle\n",
+    )?;
+    let logo = assets.join("logo & test.png");
+    generate(
+        &tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:size=64x32",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+        ],
+        &logo,
+    )?;
+    let s = Settings {
+        subtitle_mode: "burn".into(),
+        subtitle_path: sub.clone(),
+        watermark_path: logo.clone(),
+        watermark_width: 64,
+        watermark_margin: 4,
+        width: Some(640),
+        height: Some(360),
+        ..output_settings(&root, "burn-watermark")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)
+        .context("subtitle/watermark path escaping")?
+        .remove(0);
+    let frame = root.join("subtitle-watermark-preview.png");
+    let path = p.to_string_lossy().to_string();
+    generate(
+        &tools,
+        &["-i", &path, "-ss", "0.5", "-frames:v", "1", "-update", "1"],
+        &frame,
+    )?;
+    println!(
+        "PASS burned subtitles + watermark, Unicode/space/apostrophe/comma/semicolon/bracket path"
+    );
+    let s = Settings {
+        subtitle_mode: "copy".into(),
+        subtitle_path: sub,
+        metadata_title: "自定义标题".into(),
+        metadata_author: "Format Workbench".into(),
+        metadata_comment: "verified".into(),
+        ..output_settings(&root, "subtitle-mux")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let json = json_probe(&tools, &p)?;
+    ensure!(
+        json["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["codec_type"] == "subtitle"),
+        "missing muxed subtitle"
+    );
+    ensure!(
+        json["format"]["tags"]["title"] == "自定义标题",
+        "missing title"
+    );
+    println!("PASS subtitle track + metadata readback");
+    let multitrack = root.join("two audio tracks.mkv");
+    let path = source.to_string_lossy().to_string();
+    generate(
+        &tools,
+        &[
+            "-i",
+            &path,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=44100",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-t",
+            "2",
+        ],
+        &multitrack,
+    )?;
+    let s = Settings {
+        format: "mkv".into(),
+        all_audio_streams: true,
+        watermark_path: logo,
+        ..output_settings(&root, "all-tracks")
+    };
+    let p = run_case(&tools, &[multitrack], s, Operation::Convert)?.remove(0);
+    ensure!(tools.probe(&p)?.audio_streams == 2, "lost audio stream");
+    println!("PASS keep all audio streams with watermark");
+    let s = Settings {
+        disable_audio: true,
+        ..output_settings(&root, "disabled-audio")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    ensure!(!tools.probe(&p)?.audio, "audio not disabled");
+    let p = run_case(
+        &tools,
+        &[silent.clone()],
+        output_settings(&root, "silent-video"),
+        Operation::Convert,
+    )?
+    .remove(0);
+    ensure!(!tools.probe(&p)?.audio, "invented audio");
+    println!("PASS disabled audio and source without audio");
+    let s = Settings {
+        video_codec: "copy".into(),
+        audio_codec: "copy".into(),
+        ..output_settings(&root, "stream-copy")
+    };
+    let p = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        info.video_codec == "h264" && info.audio_codec == "aac",
+        "stream copy"
+    );
+    println!("PASS lossless stream-copy/remux");
+    let p = run_case(
+        &tools,
+        &[source.clone(), other.clone(), silent],
+        output_settings(&root, "join-video"),
+        Operation::Join,
+    )?
+    .remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        (4.3..=4.9).contains(&info.duration),
+        "join video duration {}",
+        info.duration
+    );
+    println!(
+        "PASS normalized video join + silent padding: {:.3}s",
+        info.duration
+    );
+    let mut s = output_settings(&root, "join-audio");
+    s.set_format("flac");
+    let p = run_case(&tools, &[source.clone(), other.clone()], s, Operation::Join)?.remove(0);
+    ensure!(
+        (3.4..=3.8).contains(&tools.probe(&p)?.duration),
+        "audio join duration"
+    );
+    println!("PASS audio join");
+    let p = run_case(
+        &tools,
+        &[source.clone(), other.clone()],
+        output_settings(&root, "mux"),
+        Operation::Mux,
+    )?
+    .remove(0);
+    ensure!(
+        (1.3..=1.8).contains(&tools.probe(&p)?.duration),
+        "mux duration"
+    );
+    println!("PASS replace/mux audio using shortest input");
+    let mut s = output_settings(&root, "mix");
+    s.set_format("wav");
+    s.audio_channels = 1;
+    s.audio_sample_rate = 16000;
+    let p = run_case(&tools, &[source.clone(), other], s, Operation::Mix)?.remove(0);
+    ensure!(
+        (1.9..=2.2).contains(&tools.probe(&p)?.duration),
+        "mix duration"
+    );
+    println!("PASS audio mix");
+    let mut s = output_settings(&root, "split-time");
+    s.set_format("wav");
+    let pieces = run_case(&tools, &inputs, s, Operation::SplitTime(0.8))?;
+    ensure!(pieces.len() == 3, "split time count");
+    for p in &pieces {
+        ensure!(tools.probe(p)?.duration <= 0.85, "split time range");
+    }
+    println!("PASS exact time split: 3 WAV files");
+    let pieces = run_case(
+        &tools,
+        &inputs,
+        output_settings(&root, "split-count"),
+        Operation::SplitCount(2),
+    )?;
+    ensure!(pieces.len() == 2, "split count");
+    println!("PASS equal video split: 2 files");
+    let s = output_settings(&root, "non-overwrite");
+    let first = run_case(&tools, &inputs, s.clone(), Operation::Convert)?.remove(0);
+    let before = std::fs::read(&first)?;
+    let second = run_case(&tools, &inputs, s, Operation::Convert)?.remove(0);
+    ensure!(
+        first != second && before == std::fs::read(first)?,
+        "overwrote existing output"
+    );
+    println!("PASS non-overwrite");
+    let invalid = Settings {
+        profile: "notarealprofile".into(),
+        ..output_settings(&root, "failure-cleanup")
+    };
+    ensure!(
+        run_case(&tools, &inputs, invalid, Operation::Convert).is_err(),
+        "invalid profile should fail"
+    );
+    ensure!(
+        std::fs::read_dir(root.join("failure-cleanup"))?
+            .next()
+            .is_none(),
+        "failed temp leaked"
+    );
+    println!("PASS FFmpeg failure and temporary cleanup");
+    let invalid = Settings {
+        format: "webm".into(),
+        video_codec: "libx264".into(),
+        ..Default::default()
+    };
+    ensure!(invalid.validate().is_err(), "container conflict");
+    println!("PASS incompatible settings rejected");
+    let settings = Settings {
+        two_pass: true,
+        video_rate_mode: "abr".into(),
+        width: Some(3840),
+        height: Some(2160),
+        preset: "veryslow".into(),
+        ..output_settings(&root, "cancel")
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker_tools = tools.clone();
+    let worker = std::thread::spawn(move || {
+        core::run_batch(worker_tools, vec![(0, source)], settings, worker_cancel, tx)
+    });
+    let mut cancelled = false;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(60)) {
+        match event {
+            Event::Started(..) => {
+                std::thread::sleep(Duration::from_millis(150));
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Event::Cancelled(_) => cancelled = true,
+            Event::Failed(_, e) => bail!("cancel test failed: {e}"),
+            Event::Finished => break,
+            _ => {}
+        }
+    }
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("cancel worker panic"))?;
+    ensure!(cancelled, "cancel event missing");
+    ensure!(
+        std::fs::read_dir(root.join("cancel"))?.next().is_none(),
+        "pass/temp files leaked after cancellation"
+    );
+    println!("PASS cancellation during two-pass with scratch cleanup");
+    println!("SELF TEST OK");
+    Ok(())
+}

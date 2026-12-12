@@ -1,0 +1,940 @@
+//! Independent FFmpeg argument construction. No shell is involved.
+use crate::{core::MediaInfo, settings::Settings};
+use anyhow::{Result, bail};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+pub fn number(v: f64) -> String {
+    let mut s = format!("{v:.8}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s.is_empty() { "0".into() } else { s }
+}
+fn pair(a: &mut Vec<OsString>, k: &str, v: impl ToString) {
+    a.push(k.into());
+    a.push(v.to_string().into());
+}
+fn input(a: &mut Vec<OsString>, p: &Path) {
+    a.push("-i".into());
+    a.push(p.as_os_str().to_owned());
+}
+fn common() -> Vec<OsString> {
+    [
+        "-hide_banner",
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect()
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Group {
+    Join,
+    Mux,
+    Mix,
+}
+struct Source {
+    args: Vec<OsString>,
+    graph: Vec<String>,
+    video: Option<String>,
+    audio: Vec<String>,
+    duration: f64,
+    count: usize,
+    trim: bool,
+    primary: PathBuf,
+}
+pub fn build(
+    input_path: &Path,
+    output: &Path,
+    s: &Settings,
+    info: Option<&MediaInfo>,
+    pass: Option<u8>,
+    passlog: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    let mut args = common();
+    if s.start > 0. {
+        pair(&mut args, "-ss", number(s.start));
+    }
+    if let Some(end) = s.end {
+        pair(&mut args, "-t", number(end - s.start));
+    }
+    input(&mut args, input_path);
+    let duration = info
+        .map(|i| i.duration)
+        .unwrap_or_else(|| s.end.unwrap_or(0.));
+    let duration = if duration > 0. {
+        s.end.unwrap_or(duration).min(duration) - s.start
+    } else {
+        s.end.map(|v| v - s.start).unwrap_or(0.)
+    };
+    let audio = info
+        .map(|i| {
+            if i.audio {
+                if s.all_audio_streams {
+                    i.audio_streams.max(1)
+                } else {
+                    1
+                }
+            } else {
+                0
+            }
+        })
+        .unwrap_or(1);
+    let source = Source {
+        args,
+        graph: Vec::new(),
+        video: if info.is_none_or(|i| i.video) {
+            Some("0:v:0".into())
+        } else {
+            None
+        },
+        audio: (0..audio).map(|i| format!("0:a:{i}")).collect(),
+        duration,
+        count: 1,
+        trim: false,
+        primary: input_path.to_path_buf(),
+    };
+    finish(source, output, s, pass, passlog)
+}
+pub fn build_group(
+    paths: &[PathBuf],
+    infos: &[MediaInfo],
+    group: Group,
+    output: &Path,
+    s: &Settings,
+    pass: Option<u8>,
+    passlog: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    if paths.len() < 2 || paths.len() != infos.len() {
+        bail!("合并/混流至少需要两份媒体");
+    }
+    if infos.iter().any(|i| i.duration <= 0.) {
+        bail!("合并/混流需要可确定时长的媒体文件");
+    }
+    if s.effective_video_codec() == "copy" && s.video() && group == Group::Join {
+        bail!("标准化拼接需要重新编码；请选择视频编码器而非流复制");
+    }
+    if s.effective_audio_codec() == "copy" && (group == Group::Join || group == Group::Mix) {
+        bail!("拼接/混音需重新编码音轨");
+    }
+    if s.all_audio_streams && group != Group::Mux {
+        bail!("拼接与混音仅处理各文件的第一条音轨");
+    }
+    if s.subtitle_mode != "none" && s.subtitle_path.as_os_str().is_empty() {
+        bail!("合并任务使用字幕时，请选择独立字幕文件");
+    }
+    let mut source = Source {
+        args: common(),
+        graph: Vec::new(),
+        video: None,
+        audio: Vec::new(),
+        duration: 0.,
+        count: paths.len(),
+        trim: true,
+        primary: paths[0].clone(),
+    };
+    for path in paths {
+        input(&mut source.args, path);
+    }
+    let needs_audio = (s.audio() || s.video() && !s.disable_audio) && pass != Some(1);
+    match group {
+        Group::Mux => {
+            if !s.video() || !infos[0].video {
+                bail!("音视频混流：第一项必须有视频，输出需选择视频容器");
+            }
+            if s.start > 0.
+                && (s.effective_video_codec() == "copy" || s.effective_audio_codec() == "copy")
+            {
+                bail!("混流并流复制时不支持选段，请先裁剪再混流，或重新编码");
+            }
+            source.video = Some("0:v:0".into());
+            for (i, info) in infos.iter().enumerate().skip(1) {
+                if !info.audio {
+                    bail!("第 {} 个混流输入不含音轨", i + 1);
+                }
+                let count = if s.all_audio_streams {
+                    info.audio_streams.max(1)
+                } else {
+                    1
+                };
+                for j in 0..count {
+                    source.audio.push(format!("{i}:a:{j}"));
+                }
+            }
+            source.duration = infos
+                .iter()
+                .map(|i| i.duration)
+                .fold(f64::INFINITY, f64::min);
+            pair(
+                &mut source.args,
+                "-t",
+                number((s.end.unwrap_or(source.duration).min(source.duration) - s.start) / s.speed),
+            );
+        }
+        Group::Mix => {
+            if !s.audio() {
+                bail!("音频混音请选择纯音频输出格式");
+            }
+            if infos.iter().any(|i| !i.audio) {
+                bail!("混音的每个输入都必须含音轨");
+            }
+            for i in 0..paths.len() {
+                source.graph.push(format!("[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[mix{i}]"));
+            }
+            source.graph.push(format!(
+                "{}amix=inputs={}:duration=longest:normalize=1[mixed]",
+                (0..paths.len())
+                    .map(|i| format!("[mix{i}]"))
+                    .collect::<String>(),
+                paths.len()
+            ));
+            source.audio.push("mixed".into());
+            source.duration = infos.iter().map(|i| i.duration).fold(0., f64::max);
+        }
+        Group::Join => {
+            if !s.video() && !s.audio() {
+                bail!("拼接请选择视频或音频输出格式");
+            }
+            let has_video = s.video();
+            if has_video && infos.iter().any(|i| !i.video) {
+                bail!("视频拼接的每个输入都必须有画面");
+            }
+            if !has_video && infos.iter().any(|i| !i.audio) {
+                bail!("音频拼接的每个输入都必须含音轨");
+            }
+            let w = s.width.unwrap_or(infos[0].width as u32).max(2) / 2 * 2;
+            let h = s.height.unwrap_or(infos[0].height as u32).max(2) / 2 * 2;
+            let fps = s.frame_rate.unwrap_or(if infos[0].frame_rate > 0. {
+                infos[0].frame_rate
+            } else {
+                30.
+            });
+            let mut pins = String::new();
+            for (i, info) in infos.iter().enumerate() {
+                if has_video {
+                    source.graph.push(format!("[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={},settb=AVTB,setpts=PTS-STARTPTS[jv{i}]",number(fps)));
+                    pins.push_str(&format!("[jv{i}]"));
+                }
+                if needs_audio {
+                    if info.audio {
+                        source.graph.push(format!("[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration={},asetpts=PTS-STARTPTS[ja{i}]",number(info.duration)));
+                    } else {
+                        source.graph.push(format!(
+                            "anullsrc=r=48000:cl=stereo,atrim=duration={}[ja{i}]",
+                            number(info.duration)
+                        ));
+                    }
+                    pins.push_str(&format!("[ja{i}]"));
+                }
+            }
+            source.graph.push(format!(
+                "{pins}concat=n={}:v={}:a={}{}{}",
+                paths.len(),
+                u8::from(has_video),
+                u8::from(needs_audio),
+                if has_video { "[joinedv]" } else { "" },
+                if needs_audio { "[joineda]" } else { "" }
+            ));
+            if has_video {
+                source.video = Some("joinedv".into());
+            }
+            if needs_audio {
+                source.audio.push("joineda".into());
+            }
+            source.duration = infos.iter().map(|i| i.duration).sum();
+        }
+    }
+    finish(source, output, s, pass, passlog)
+}
+fn time_filters(s: &Settings, video: bool, trim: bool, duration: f64) -> Vec<String> {
+    let mut f = Vec::new();
+    let (trim_name, pts_name) = if video {
+        ("trim", "setpts")
+    } else {
+        ("atrim", "asetpts")
+    };
+    if trim {
+        let mut value = format!("{trim_name}=start={}", number(s.start));
+        if let Some(end) = s.end {
+            value.push_str(&format!(":end={}", number(end)));
+        }
+        f.push(value);
+        f.push(format!("{pts_name}=PTS-STARTPTS"));
+    } else if s.end.is_some() {
+        f.push(format!("{trim_name}=duration={}", number(duration)));
+        f.push(format!("{pts_name}=PTS-STARTPTS"));
+    }
+    f
+}
+fn video_filters(s: &Settings, trim: bool, duration: f64, primary: &Path) -> Vec<String> {
+    let mut f = time_filters(s, true, trim, duration);
+    if s.crop_width > 0 {
+        f.push(format!(
+            "crop={}:{}:{}:{}",
+            s.crop_width, s.crop_height, s.crop_x, s.crop_y
+        ));
+    }
+    if s.deinterlace {
+        f.push("yadif".into());
+    }
+    match s.rotation {
+        90 => f.push("transpose=clock".into()),
+        180 => {
+            f.push("hflip".into());
+            f.push("vflip".into());
+        }
+        270 => f.push("transpose=cclock".into()),
+        _ => {}
+    }
+    if s.flip_horizontal {
+        f.push("hflip".into());
+    }
+    if s.flip_vertical {
+        f.push("vflip".into());
+    }
+    if s.video_denoise {
+        f.push("hqdn3d".into());
+    }
+    if s.sharpen {
+        f.push("unsharp=5:5:0.8:5:5:0".into());
+    }
+    if s.brightness != 0. || s.contrast != 1. || s.saturation != 1. {
+        f.push(format!(
+            "eq=brightness={}:contrast={}:saturation={}",
+            number(s.brightness),
+            number(s.contrast),
+            number(s.saturation)
+        ));
+    }
+    match (s.width, s.height) {
+        (Some(w), Some(h)) => {
+            match s.scale_mode.as_str() {
+                "stretch" => f.push(format!("scale={w}:{h}")),
+                "fill" => {
+                    f.push(format!(
+                        "scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2"
+                    ));
+                    f.push(format!("crop={w}:{h}"));
+                }
+                _ => {
+                    f.push(format!(
+                        "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+                    ));
+                    f.push(format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"));
+                }
+            }
+            f.push("setsar=1".into());
+        }
+        (Some(w), None) => f.push(format!("scale={w}:-2")),
+        (None, Some(h)) => f.push(format!("scale=-2:{h}")),
+        _ => {}
+    }
+    if s.subtitle_mode == "burn" {
+        let p = if s.subtitle_path.as_os_str().is_empty() {
+            primary
+        } else {
+            &s.subtitle_path
+        };
+        let rgb = &s.subtitle_color;
+        let style = format!(
+            "FontName={},FontSize={},PrimaryColour=&H00{}{}{},Outline={}",
+            s.subtitle_font,
+            s.subtitle_size,
+            &rgb[4..6],
+            &rgb[2..4],
+            &rgb[0..2],
+            number(s.subtitle_outline)
+        );
+        if s.start > 0. {
+            f.push(format!("setpts=PTS+{}/TB", number(s.start)));
+        }
+        let mut subtitle = format!(
+            "subtitles=filename={}:force_style={}",
+            filter_value(&p.to_string_lossy()),
+            filter_value(&style)
+        );
+        if s.subtitle_path.as_os_str().is_empty() {
+            subtitle.push_str(&format!(":si={}", s.subtitle_stream));
+        } else {
+            subtitle.push_str(&format!(":charenc={}", s.subtitle_encoding));
+        }
+        f.push(subtitle);
+        f.push("setpts=PTS-STARTPTS".into());
+    }
+    if s.reverse {
+        f.push("reverse".into());
+        f.push("setpts=PTS-STARTPTS".into());
+    }
+    if s.speed != 1. {
+        f.push(format!("setpts=PTS/{}", number(s.speed)));
+    }
+    if s.video_fade_in > 0. {
+        f.push(format!("fade=t=in:st=0:d={}", number(s.video_fade_in)));
+    }
+    if s.video_fade_out > 0. {
+        f.push(format!(
+            "fade=t=out:st={}:d={}",
+            number((duration / s.speed - s.video_fade_out).max(0.)),
+            number(s.video_fade_out)
+        ));
+    }
+    f
+}
+fn audio_filters(s: &Settings, trim: bool, duration: f64) -> Vec<String> {
+    let mut f = time_filters(s, false, trim, duration);
+    if s.reverse {
+        f.push("areverse".into());
+    }
+    let mut speed = s.speed;
+    while speed < 0.5 {
+        f.push("atempo=0.5".into());
+        speed /= 0.5;
+    }
+    while speed > 2. {
+        f.push("atempo=2".into());
+        speed /= 2.;
+    }
+    if (speed - 1.).abs() > 1e-9 {
+        f.push(format!("atempo={}", number(speed)));
+    }
+    if s.volume != 1. {
+        f.push(format!("volume={}", number(s.volume)));
+    }
+    if s.audio_denoise {
+        f.push("afftdn".into());
+    }
+    if s.normalize_audio {
+        f.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
+    }
+    if s.echo {
+        f.push("aecho=0.8:0.7:60:0.3".into());
+    }
+    if s.audio_fade_in > 0. {
+        f.push(format!("afade=t=in:st=0:d={}", number(s.audio_fade_in)));
+    }
+    if s.audio_fade_out > 0. {
+        f.push(format!(
+            "afade=t=out:st={}:d={}",
+            number((duration / s.speed - s.audio_fade_out).max(0.)),
+            number(s.audio_fade_out)
+        ));
+    }
+    f
+}
+// FFmpeg has two escaping layers: the option parser, then the filtergraph parser.
+// Escape both explicitly, rather than relying on shell quoting (there is no shell).
+pub fn filter_value(value: &str) -> String {
+    let mut option = String::new();
+    for c in value.replace('\\', "/").chars() {
+        if matches!(c, ':' | '\'' | '\\') {
+            option.push('\\');
+        }
+        option.push(c);
+    }
+    let mut graph = String::new();
+    for c in option.chars() {
+        if matches!(c, '\\' | '\'' | '[' | ']' | ',' | ';') {
+            graph.push('\\');
+        }
+        graph.push(c);
+    }
+    graph
+}
+fn video_codec(
+    a: &mut Vec<OsString>,
+    s: &Settings,
+    pass: Option<u8>,
+    passlog: Option<&Path>,
+) -> Result<()> {
+    let c = s.effective_video_codec();
+    pair(a, "-c:v", c);
+    if c == "copy" {
+        return Ok(());
+    }
+    if s.video_rate_mode == "crf" {
+        if c.ends_with("_nvenc") {
+            pair(a, "-rc", "vbr");
+            pair(a, "-cq:v", s.crf);
+            pair(a, "-b:v", 0);
+        } else if c.ends_with("_qsv") {
+            pair(a, "-global_quality", s.crf);
+        } else if c.ends_with("_amf") {
+            pair(a, "-rc", "cqp");
+            pair(a, "-qp_i", s.crf);
+            pair(a, "-qp_p", s.crf);
+        } else {
+            pair(a, "-crf", s.crf);
+            if c.starts_with("libvpx") || c == "libaom-av1" {
+                pair(a, "-b:v", 0);
+            }
+        }
+    } else {
+        let rate = format!("{}k", s.video_bitrate);
+        pair(a, "-b:v", &rate);
+        if s.video_rate_mode == "cbr" {
+            if c.ends_with("_nvenc") || c.ends_with("_amf") {
+                pair(a, "-rc", "cbr");
+            }
+            pair(a, "-minrate", &rate);
+            pair(a, "-maxrate", &rate);
+            pair(
+                a,
+                "-bufsize",
+                format!("{}k", s.buffer_size.unwrap_or(s.video_bitrate * 2)),
+            );
+            if c == "libx264" {
+                pair(a, "-x264-params", "nal-hrd=cbr:force-cfr=1");
+            }
+        } else {
+            if let Some(rate) = s.maxrate {
+                pair(a, "-maxrate", format!("{rate}k"));
+            }
+            if let Some(size) = s.buffer_size {
+                pair(a, "-bufsize", format!("{size}k"));
+            }
+        }
+    }
+    if s.preset != "auto" {
+        pair(a, "-preset", &s.preset);
+    } else if c == "libx264" || c == "libx265" {
+        pair(a, "-preset", "medium");
+    }
+    if c.starts_with("libvpx") {
+        pair(a, "-deadline", "good");
+        pair(a, "-cpu-used", 2);
+    }
+    if c == "libaom-av1" {
+        pair(a, "-cpu-used", 6);
+    }
+    if s.pixel_format != "auto" {
+        pair(a, "-pix_fmt", &s.pixel_format);
+    }
+    if s.profile != "auto" {
+        pair(a, "-profile:v", &s.profile);
+    }
+    if s.level != "auto" {
+        pair(a, "-level:v", &s.level);
+    }
+    if let Some(g) = s.gop {
+        pair(a, "-g", g);
+    }
+    if let Some(b) = s.b_frames {
+        pair(a, "-bf", b);
+    }
+    if s.threads > 0 {
+        pair(a, "-threads", s.threads);
+    }
+    if let Some(fps) = s.frame_rate {
+        pair(a, "-r", number(fps));
+        pair(a, "-fps_mode", "cfr");
+    } else if s.speed != 1. {
+        pair(a, "-fps_mode", "passthrough");
+    }
+    if let Some(pass) = pass {
+        let stats = passlog
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "pass".into());
+        if c == "libx265" {
+            pair(a, "-x265-params", format!("pass={pass}:stats={stats}"));
+        } else {
+            pair(a, "-pass", pass);
+            pair(a, "-passlogfile", stats);
+        }
+    }
+    Ok(())
+}
+fn audio_codec(a: &mut Vec<OsString>, s: &Settings) {
+    let c = s.effective_audio_codec();
+    pair(a, "-c:a", c);
+    if c == "copy" {
+        return;
+    }
+    if !c.starts_with("pcm_") && !["flac", "alac"].contains(&c) {
+        pair(a, "-b:a", format!("{}k", s.bitrate));
+    }
+    if s.audio_sample_rate > 0 {
+        pair(a, "-ar", s.audio_sample_rate);
+    }
+    if s.audio_channels > 0 {
+        pair(a, "-ac", s.audio_channels);
+    }
+}
+fn finish(
+    mut source: Source,
+    output: &Path,
+    s: &Settings,
+    pass: Option<u8>,
+    passlog: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    s.validate()?;
+    let first = pass == Some(1);
+    let duration = if source.trim {
+        (s.end.unwrap_or(source.duration).min(source.duration) - s.start).max(0.)
+    } else {
+        source.duration
+    };
+    if source.duration > 0. && duration <= 0. {
+        bail!("开始时间超出媒体时长");
+    }
+    if s.reverse && duration > 600. {
+        bail!("倒放需要缓存整段媒体；请将选段缩短至 600 秒以内");
+    }
+    if (s.video_fade_out > 0. || s.audio_fade_out > 0.) && duration <= 0. {
+        bail!("淡出需要可确定的片段时长");
+    }
+    let mut maps = Vec::<String>::new();
+    let needs_video = !s.audio();
+    let needs_audio = (s.audio() || s.video() && !s.disable_audio) && !first;
+    if needs_video {
+        let v = source
+            .video
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("源文件不含视频或图像"))?;
+        if s.video() && s.effective_video_codec() == "copy" {
+            maps.push(v);
+        } else {
+            let mut f = video_filters(s, source.trim, duration, &source.primary);
+            if f.is_empty() {
+                f.push("null".into());
+            }
+            source.graph.push(format!("[{v}]{}[basev]", f.join(",")));
+            let mut current = "basev";
+            if !s.watermark_path.as_os_str().is_empty() {
+                input(&mut source.args, &s.watermark_path);
+                let index = source.count;
+                source.count += 1;
+                let scale = if s.watermark_width > 0 {
+                    format!(",scale={}:-1", s.watermark_width)
+                } else {
+                    String::new()
+                };
+                source.graph.push(format!(
+                    "[{index}:v:0]format=rgba{scale},colorchannelmixer=aa={}[wm]",
+                    number(s.watermark_opacity)
+                ));
+                let m = s.watermark_margin;
+                let (x, y) = match s.watermark_position.as_str() {
+                    "tl" => (m.to_string(), m.to_string()),
+                    "tr" => (format!("W-w-{m}"), m.to_string()),
+                    "bl" => (m.to_string(), format!("H-h-{m}")),
+                    "center" => ("(W-w)/2".into(), "(H-h)/2".into()),
+                    _ => (format!("W-w-{m}"), format!("H-h-{m}")),
+                };
+                source.graph.push(format!(
+                    "[basev][wm]overlay={x}:{y}:eof_action=repeat[watermarked]"
+                ));
+                current = "watermarked";
+            }
+            if s.format == "gif" {
+                let scale = if s.width.is_none() && s.height.is_none() {
+                    ",scale=640:-2"
+                } else {
+                    ""
+                };
+                source.graph.push(format!("[{current}]fps={}{scale},split[palin][gifin];[palin]palettegen[palette];[gifin][palette]paletteuse[vout]",number(s.frame_rate.unwrap_or(12.))));
+            } else {
+                source.graph.push(format!("[{current}]null[vout]"));
+            }
+            maps.push("[vout]".into());
+        }
+    }
+    if needs_audio {
+        if source.audio.is_empty() && s.audio() {
+            bail!("源文件不含音轨");
+        }
+        if s.audio() {
+            source.audio.truncate(1);
+        }
+        for (i, reference) in source.audio.iter().enumerate() {
+            if s.effective_audio_codec() == "copy" {
+                maps.push(reference.clone());
+            } else {
+                if s.audio_sample_rate == 0 && s.normalize_audio {
+                    pair(&mut source.args, "-ar", 48000);
+                }
+                let mut f = audio_filters(s, source.trim, duration);
+                if f.is_empty() {
+                    f.push("anull".into());
+                }
+                source
+                    .graph
+                    .push(format!("[{reference}]{}[aout{i}]", f.join(",")));
+                maps.push(format!("[aout{i}]"));
+            }
+        }
+    }
+    if !first && s.subtitle_mode == "copy" {
+        if !s.subtitle_path.as_os_str().is_empty() {
+            if s.start > 0. {
+                pair(&mut source.args, "-ss", number(s.start));
+            }
+            input(&mut source.args, &s.subtitle_path);
+            maps.push(format!("{}:s:0", source.count));
+        } else {
+            maps.push(format!("0:s:{}?", s.subtitle_stream));
+        }
+    }
+    if !source.graph.is_empty() {
+        pair(&mut source.args, "-filter_complex_threads", 1);
+        pair(&mut source.args, "-filter_complex", source.graph.join(";"));
+    }
+    for map in maps {
+        pair(&mut source.args, "-map", map);
+    }
+    if s.video() {
+        video_codec(&mut source.args, s, pass, passlog)?;
+    } else if s.image() {
+        if s.format == "gif" {
+            pair(&mut source.args, "-loop", 0);
+        } else {
+            pair(&mut source.args, "-frames:v", 1);
+            pair(
+                &mut source.args,
+                "-c:v",
+                match s.format.as_str() {
+                    "png" => "png",
+                    "jpg" => "mjpeg",
+                    "webp" => "libwebp",
+                    "bmp" => "bmp",
+                    "tiff" => "tiff",
+                    _ => "libaom-av1",
+                },
+            );
+            match s.format.as_str() {
+                "jpg" => pair(&mut source.args, "-q:v", [8, 4, 2][s.quality as usize]),
+                "webp" => pair(
+                    &mut source.args,
+                    "-quality",
+                    [65, 80, 95][s.quality as usize],
+                ),
+                "avif" => {
+                    pair(&mut source.args, "-cpu-used", 6);
+                    pair(&mut source.args, "-still-picture", 1);
+                    pair(&mut source.args, "-crf", [40, 30, 20][s.quality as usize]);
+                }
+                _ => {}
+            }
+            if s.format != "avif" {
+                pair(&mut source.args, "-update", 1);
+            }
+        }
+    }
+    if needs_audio && !source.audio.is_empty() {
+        audio_codec(&mut source.args, s);
+    } else {
+        source.args.push("-an".into());
+    }
+    if !first {
+        if s.subtitle_mode == "copy" {
+            pair(
+                &mut source.args,
+                "-c:s",
+                match s.format.as_str() {
+                    "mp4" | "mov" => "mov_text",
+                    "webm" => "webvtt",
+                    _ => "copy",
+                },
+            );
+        } else {
+            source.args.push("-sn".into());
+        }
+        if !s.keep_metadata {
+            pair(&mut source.args, "-map_metadata", -1);
+            pair(&mut source.args, "-map_chapters", -1);
+        }
+        for (key, value) in [
+            ("title", &s.metadata_title),
+            ("artist", &s.metadata_author),
+            ("comment", &s.metadata_comment),
+        ] {
+            if !value.is_empty() {
+                pair(&mut source.args, "-metadata", format!("{key}={value}"));
+            }
+        }
+        if ["mp4", "mov", "m4a"].contains(&s.format.as_str()) {
+            pair(&mut source.args, "-movflags", "+faststart");
+        }
+        if s.format == "mpg" {
+            pair(&mut source.args, "-f", "mpeg");
+        }
+        source.args.push(output.as_os_str().to_owned());
+    } else {
+        pair(&mut source.args, "-f", "null");
+        source.args.push("-".into());
+    }
+    Ok(source.args)
+}
+pub fn preview(args: &[OsString]) -> String {
+    args.iter()
+        .map(|s| format!("\"{}\"", s.to_string_lossy().replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(s: &Settings) -> String {
+        preview(
+            &build(
+                Path::new("中文 & 文件.mp4"),
+                Path::new("out.mp4"),
+                s,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+    #[test]
+    fn resolution_policies() {
+        for (mode, expected) in [
+            ("fit", "pad=854:480"),
+            ("fill", "crop=854:480"),
+            ("stretch", "scale=854:480"),
+        ] {
+            let s = Settings {
+                width: Some(854),
+                height: Some(480),
+                scale_mode: mode.into(),
+                ..Default::default()
+            };
+            assert!(args(&s).contains(expected));
+        }
+    }
+    #[test]
+    fn real_codec_and_bitrate_options() {
+        let s = Settings {
+            video_codec: "libx265".into(),
+            video_rate_mode: "abr".into(),
+            video_bitrate: 2371,
+            bitrate: 157,
+            frame_rate: Some(25.),
+            audio_sample_rate: 48000,
+            audio_channels: 2,
+            ..Default::default()
+        };
+        let a = args(&s);
+        for v in ["libx265", "2371k", "157k", "48000", "25"] {
+            assert!(a.contains(v), "{a}");
+        }
+    }
+    #[test]
+    fn bitrate_modes_never_emit_quality_options() {
+        for codec in ["libx264", "libx265", "h264_nvenc", "hevc_nvenc"] {
+            for mode in ["abr", "cbr"] {
+                let s = Settings {
+                    video_codec: codec.into(),
+                    video_rate_mode: mode.into(),
+                    video_bitrate: 2371,
+                    crf: u8::MAX,
+                    ..Default::default()
+                };
+                let a = build(
+                    Path::new("in.mp4"),
+                    Path::new("out.mp4"),
+                    &s,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    a.windows(2)
+                        .any(|p| p == [OsString::from("-b:v"), OsString::from("2371k")])
+                );
+                for quality in ["-crf", "-cq:v", "-global_quality", "-qp_i", "-qp_p"] {
+                    assert!(!a.iter().any(|v| v == quality), "{codec} {mode}: {quality}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn two_pass_first_is_video_only() {
+        let s = Settings {
+            two_pass: true,
+            video_rate_mode: "abr".into(),
+            ..Default::default()
+        };
+        let a = build(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &s,
+            None,
+            Some(1),
+            Some(Path::new("pass")),
+        )
+        .unwrap();
+        assert!(
+            a.windows(2)
+                .any(|v| v == [OsString::from("-pass"), OsString::from("1")])
+        );
+        assert_eq!(a.last().unwrap(), "-");
+        assert!(!a.iter().any(|v| v == "-c:a"));
+    }
+    #[test]
+    fn no_audio_track_has_no_audio_filter() {
+        let info = MediaInfo {
+            video: true,
+            ..Default::default()
+        };
+        let a = preview(
+            &build(
+                Path::new("silent.mp4"),
+                Path::new("out.mp4"),
+                &Settings::default(),
+                Some(&info),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(!a.contains("[0:a"));
+    }
+    #[test]
+    fn all_audio_survives_watermark_input() {
+        let info = MediaInfo {
+            video: true,
+            audio: true,
+            audio_streams: 2,
+            ..Default::default()
+        };
+        let s = Settings {
+            all_audio_streams: false,
+            watermark_path: "logo.png".into(),
+            ..Default::default()
+        };
+        let a = preview(
+            &build(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                &s,
+                Some(&info),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(!a.contains("[0:a:1]"));
+    }
+    #[test]
+    fn subtitle_path_is_filter_escaped() {
+        let s = filter_value(r"C:\中文 & dir\a'b,[c];.srt");
+        assert!(s.contains("C"));
+        assert!(!s.contains("\\中文"));
+        assert!(s.contains("\\,"));
+    }
+}

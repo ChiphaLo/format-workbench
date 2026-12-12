@@ -1,0 +1,23 @@
+[package]
+name = "format-workbench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A native GPUI media conversion workbench"
+
+[workspace]
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "cb549019fb2982acbfc92f86cf8db6347cf2a188", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "cb549019fb2982acbfc92f86cf8db6347cf2a188", default-features = false, features = ["x11", "wayland"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = true
