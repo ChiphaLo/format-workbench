@@ -254,6 +254,7 @@ impl Workbench {
                     this.fail("没有新的可支持媒体文件");
                 } else {
                     this.info(format!("已添加 {count} 个文件"));
+                    this.ensure_usable_format(cx);
                 }
                 cx.notify();
             });
@@ -472,10 +473,19 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if let Some(reason) = self.format_blocker(&settings.format) {
+            self.fail(format!(
+                "不能输出 {}：{reason}",
+                settings.format.to_uppercase()
+            ));
+            cx.notify();
+            return;
+        }
+        let skipped = self.skipped_jobs();
         let jobs = self
             .jobs
             .iter()
-            .filter(|j| j.state != State::Done)
+            .filter(|j| j.state != State::Done && !skipped.iter().any(|(id, _)| *id == j.id))
             .map(|j| {
                 (
                     j.id,
@@ -484,6 +494,15 @@ impl Workbench {
                 )
             })
             .collect::<Vec<_>>();
+        if jobs.is_empty() && !skipped.is_empty() {
+            self.fail(format!(
+                "队列里的文件都不能转成 {}：{}",
+                settings.format.to_uppercase(),
+                skipped[0].1
+            ));
+            cx.notify();
+            return;
+        }
         if jobs.is_empty() {
             self.fail("请先添加文件；已完成任务不会重复转换。");
             cx.notify();
@@ -496,6 +515,7 @@ impl Workbench {
             return;
         }
         self.batch_ids = jobs.iter().map(|j| j.0).collect();
+        self.batch_ids.extend(skipped.iter().map(|(id, _)| *id));
         for j in &mut self.jobs {
             if self.batch_ids.contains(&j.id) {
                 j.state = State::Waiting;
@@ -503,6 +523,10 @@ impl Workbench {
                 j.error.clear();
                 j.output = None;
                 j.output_count = 0;
+            }
+            if let Some((_, reason)) = skipped.iter().find(|(id, _)| *id == j.id) {
+                j.state = State::Failed;
+                j.error = format!("已跳过：{reason}");
             }
         }
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -1241,6 +1265,74 @@ impl Workbench {
             }
         }))
     }
+    /// Pending files that a format would be applied to, with their effective format.
+    fn pending_jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| j.state != State::Done)
+    }
+    /// `Some(reason)` when no pending file (or the operation itself) can produce `format`.
+    /// Mixed queues keep a format available while at least one file can use it.
+    fn format_blocker(&self, format: &str) -> Option<&'static str> {
+        if let Some(reason) = operation_blocker(self.operation, format) {
+            return Some(reason);
+        }
+        if (1..=3).contains(&self.operation) {
+            return self
+                .pending_jobs()
+                .enumerate()
+                .find_map(|(i, j)| group_input_blocker(self.operation, &j.info, i, format));
+        }
+        let mut reasons = self
+            .pending_jobs()
+            .filter(|j| j.settings.is_none())
+            .map(|j| convert_blocker(source(&j.path, &j.info), &j.info, format))
+            .peekable();
+        reasons.peek()?;
+        let mut first = None;
+        for r in reasons {
+            match r {
+                None => return None,
+                Some(r) => first = first.or(Some(r)),
+            }
+        }
+        first
+    }
+    /// Files that will be skipped with the current format, for the hint under the format chips.
+    fn skipped_jobs(&self) -> Vec<(usize, &'static str)> {
+        if (1..=3).contains(&self.operation) {
+            return Vec::new();
+        }
+        self.pending_jobs()
+            .filter_map(|j| {
+                let format = j
+                    .settings
+                    .as_ref()
+                    .map(|s| s.format.as_str())
+                    .unwrap_or(&self.settings.format);
+                convert_blocker(source(&j.path, &j.info), &j.info, format).map(|r| (j.id, r))
+            })
+            .collect()
+    }
+    /// After the queue or operation changes, move off a format that nothing can use.
+    fn ensure_usable_format(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.format_blocker(&self.settings.format.clone()).is_none() {
+            return;
+        }
+        let preferred = ["mp4", "mp3", "png", "gif"];
+        let next = preferred
+            .into_iter()
+            .chain(crate::settings::VIDEO_FORMATS.iter().copied())
+            .chain(crate::settings::AUDIO_FORMATS.iter().copied())
+            .chain(crate::settings::IMAGE_FORMATS.iter().copied())
+            .find(|f| self.format_blocker(f).is_none());
+        if let Some(f) = next {
+            let old = self.settings.format.to_uppercase();
+            self.switch_format(f, cx);
+            self.info(format!(
+                "{old} 不适用于当前文件，已改为 {}",
+                f.to_uppercase()
+            ));
+        }
+    }
     /// Switch the output container. When the other fields currently fail validation,
     /// only the fields that `set_format` resets are rewritten, so unsaved edits survive.
     fn switch_format(&mut self, format: &str, cx: &mut Context<Self>) {
@@ -1316,18 +1408,21 @@ impl Workbench {
                     .child(title),
             );
             for &f in group {
-                row = row.child(
-                    chip(
-                        format!("fmt-{f}"),
-                        f.to_uppercase(),
-                        self.settings.format == f,
-                        busy,
-                    )
-                    .on_click_if(
-                        !busy,
-                        cx.listener(move |this, _, _, cx| this.switch_format(f, cx)),
-                    ),
+                let blocker = self.format_blocker(f);
+                let mut el = chip(
+                    format!("fmt-{f}"),
+                    f.to_uppercase(),
+                    self.settings.format == f,
+                    busy || blocker.is_some(),
+                )
+                .on_click_if(
+                    !busy && blocker.is_none(),
+                    cx.listener(move |this, _, _, cx| this.switch_format(f, cx)),
                 );
+                if let Some(reason) = blocker {
+                    el = el.tooltip(move |_, cx| cx.new(|_| Hint(reason)).into());
+                }
+                row = row.child(el);
             }
             formats = formats.child(row);
         }
@@ -1388,6 +1483,7 @@ impl Workbench {
                             cx.listener(move |this, _, _, cx| {
                                 if !this.running {
                                     this.operation = i as u8;
+                                    this.ensure_usable_format(cx);
                                     cx.notify();
                                 }
                             }),
@@ -1414,6 +1510,25 @@ impl Workbench {
                             }
                             _ => "将各文件第一条音轨混音，按最长输入时长输出。请选择音频容器。",
                         },
+                    ));
+                }
+                let skipped = self.skipped_jobs();
+                let current_blocker = self.format_blocker(&self.settings.format);
+                if let Some(reason) = current_blocker {
+                    formats = formats.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(ERR))
+                            .child(format!("当前格式不可用：{reason}。请另选一个格式。")),
+                    );
+                } else if !skipped.is_empty() {
+                    formats = formats.child(div().text_size(px(11.)).text_color(rgb(ERR)).child(
+                        format!(
+                            "队列里有 {} 个文件不能转成 {}（{}），开始后会跳过它们。",
+                            skipped.len(),
+                            self.settings.format.to_uppercase(),
+                            skipped[0].1
+                        ),
                     ));
                 }
                 page = page.child(section("输出格式", formats));
@@ -2474,6 +2589,80 @@ fn section(title: &str, content: Div) -> Div {
         )
         .child(content)
 }
+/// What a queued file actually contains, from ffprobe plus the extension for images.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Video,
+    Audio,
+    Image,
+    AnimatedImage,
+    Unknown,
+}
+fn source(path: &Path, info: &MediaInfo) -> Source {
+    if kind(path) == 3 {
+        // A still image probes as one frame with no (or a 0.04 s) duration.
+        if info.duration > 0.1 {
+            Source::AnimatedImage
+        } else {
+            Source::Image
+        }
+    } else if info.video {
+        Source::Video
+    } else if info.audio {
+        Source::Audio
+    } else {
+        Source::Unknown
+    }
+}
+fn is_video_format(f: &str) -> bool {
+    crate::settings::VIDEO_FORMATS.contains(&f)
+}
+fn is_audio_format(f: &str) -> bool {
+    crate::settings::AUDIO_FORMATS.contains(&f)
+}
+/// Why one file cannot be converted to `format`, or `None` when it can.
+fn convert_blocker(src: Source, info: &MediaInfo, format: &str) -> Option<&'static str> {
+    let video = is_video_format(format);
+    let audio = is_audio_format(format);
+    match src {
+        Source::Video if audio && !info.audio => Some("视频没有音轨，不能转成音频"),
+        Source::Video if !video && !audio && format != "gif" => {
+            Some("视频不能转成静态图片，动图请选 GIF")
+        }
+        Source::Audio if !audio => Some("音频没有画面，只能转成音频格式"),
+        Source::Image if video || audio => Some("静态图片只能转成图像格式"),
+        Source::AnimatedImage if audio => Some("动图没有声音，不能转成音频"),
+        _ => None,
+    }
+}
+/// Why a whole operation cannot produce `format`, ignoring individual files.
+fn operation_blocker(operation: u8, format: &str) -> Option<&'static str> {
+    let video = is_video_format(format);
+    let audio = is_audio_format(format);
+    match operation {
+        1 if !video && !audio => Some("拼接只能输出视频或音频格式"),
+        2 if !video => Some("音视频混流只能输出视频格式"),
+        3 if !audio => Some("音频混音只能输出音频格式"),
+        4 | 5 if !video && !audio => Some("分割只能输出视频或音频格式"),
+        _ => None,
+    }
+}
+/// For combined operations every input is used together, so one bad input blocks the format.
+fn group_input_blocker(
+    operation: u8,
+    info: &MediaInfo,
+    index: usize,
+    format: &str,
+) -> Option<&'static str> {
+    match operation {
+        1 if is_video_format(format) && !info.video => Some("视频拼接的每个文件都要有画面"),
+        1 if is_audio_format(format) && !info.audio => Some("音频拼接的每个文件都要有音轨"),
+        2 if index == 0 && !info.video => Some("混流的第一个文件要提供画面"),
+        2 if index > 0 && !info.audio => Some("混流的后续文件要提供音轨"),
+        3 if !info.audio => Some("混音的每个文件都要有音轨"),
+        _ => None,
+    }
+}
 fn extension(p: &Path) -> String {
     p.extension()
         .unwrap_or_default()
@@ -2619,6 +2808,66 @@ mod tests {
         assert_eq!(p.parent().unwrap().file_name().unwrap(), "presets");
     }
 
+    #[::core::prelude::v1::test]
+    fn output_formats_follow_the_input_type() {
+        let video = MediaInfo {
+            video: true,
+            audio: true,
+            duration: 3.,
+            ..Default::default()
+        };
+        let silent = MediaInfo {
+            video: true,
+            duration: 3.,
+            ..Default::default()
+        };
+        let audio = MediaInfo {
+            audio: true,
+            duration: 4.,
+            ..Default::default()
+        };
+        let still = MediaInfo {
+            video: true,
+            ..Default::default()
+        };
+        let anim = MediaInfo {
+            video: true,
+            duration: 1.,
+            ..Default::default()
+        };
+        let v = source(Path::new("a.mp4"), &video);
+        assert_eq!(v, Source::Video);
+        assert!(convert_blocker(v, &video, "mkv").is_none());
+        assert!(convert_blocker(v, &video, "mp3").is_none());
+        assert!(convert_blocker(v, &video, "gif").is_none());
+        for f in ["png", "jpg", "webp", "bmp", "tiff", "avif"] {
+            assert!(convert_blocker(v, &video, f).is_some(), "{f}");
+        }
+        let sv = source(Path::new("b.mov"), &silent);
+        assert!(convert_blocker(sv, &silent, "mp3").is_some());
+        let a = source(Path::new("c.wav"), &audio);
+        assert_eq!(a, Source::Audio);
+        assert!(convert_blocker(a, &audio, "flac").is_none());
+        assert!(convert_blocker(a, &audio, "mp4").is_some());
+        assert!(convert_blocker(a, &audio, "png").is_some());
+        let i = source(Path::new("d.png"), &still);
+        assert_eq!(i, Source::Image);
+        assert!(convert_blocker(i, &still, "jpg").is_none());
+        assert!(convert_blocker(i, &still, "mp4").is_some());
+        assert!(convert_blocker(i, &still, "mp3").is_some());
+        let g = source(Path::new("e.gif"), &anim);
+        assert_eq!(g, Source::AnimatedImage);
+        assert!(convert_blocker(g, &anim, "mp4").is_none());
+        assert!(convert_blocker(g, &anim, "png").is_none());
+        assert!(convert_blocker(g, &anim, "mp3").is_some());
+        assert!(operation_blocker(2, "mp3").is_some());
+        assert!(operation_blocker(3, "mp4").is_some());
+        assert!(operation_blocker(1, "png").is_some());
+        assert!(operation_blocker(4, "gif").is_some());
+        assert!(operation_blocker(0, "png").is_none());
+        assert!(group_input_blocker(2, &audio, 0, "mp4").is_some());
+        assert!(group_input_blocker(2, &audio, 1, "mp4").is_none());
+    }
     #[::core::prelude::v1::test]
     fn durations_show_hours_when_needed() {
         assert_eq!(time(65.), "01:05");
