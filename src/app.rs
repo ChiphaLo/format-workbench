@@ -14,24 +14,25 @@ use std::{
     },
     time::Duration,
 };
-// Warm ivory palette: low saturation, one brown accent, status colours kept soft.
-const BG: u32 = 0xf4f0e8;
-const PANEL: u32 = 0xfaf7f1;
-const SURFACE: u32 = 0xfffdf8;
-const SUBTLE: u32 = 0xf1ece2;
-const LINE: u32 = 0xe5ddd0;
-const LINE_STRONG: u32 = 0xcdbfa8;
-const INK: u32 = 0x2e2822;
-const TEXT_2: u32 = 0x6b6157;
-const MUTED: u32 = 0x72675a;
-const ACCENT: u32 = 0x7a5a3a;
-const ACCENT_HOVER: u32 = 0x684c30;
-const ACCENT_SOFT: u32 = 0xefe5d5;
-const ACCENT_LINE: u32 = 0xc9ae88;
-const ON_ACCENT: u32 = 0xfffbf3;
-const OK: u32 = 0x5f7d55;
-const ERR: u32 = 0xa9503f;
-const ERR_SOFT: u32 = 0xf7e9e4;
+// Original neutral palette: black, white and greys; selection is solid black.
+const BG: u32 = 0xf5f5f5;
+const PANEL: u32 = 0xffffff;
+const SURFACE: u32 = 0xffffff;
+const SUBTLE: u32 = 0xf6f6f6;
+const HOVER: u32 = 0xf3f3f3;
+const LINE: u32 = 0xe9e9e9;
+const LINE_STRONG: u32 = 0xababab;
+const FAINT: u32 = 0xc7c7c7;
+const INK: u32 = 0x171717;
+const TEXT_2: u32 = 0x656565;
+const MUTED: u32 = 0x858585;
+const ACCENT: u32 = 0x171717;
+const ACCENT_HOVER: u32 = 0x383838;
+const ON_ACCENT: u32 = 0xffffff;
+const ON_ACCENT_MUTED: u32 = 0xaaaaaa;
+const OK: u32 = 0x368061;
+const ERR: u32 = 0xb34b4b;
+const ERR_SOFT: u32 = 0xfbf0f0;
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Waiting,
@@ -796,10 +797,10 @@ impl Workbench {
                     .items_center()
                     .justify_center()
                     .gap(px(2.))
-                    .bg(rgb(if active { ACCENT_SOFT } else { BG }))
-                    .text_color(rgb(if active { ACCENT } else { MUTED }))
+                    .bg(rgb(if active { ACCENT } else { BG }))
+                    .text_color(rgb(if active { ON_ACCENT } else { MUTED }))
                     .when(!active, |s| {
-                        s.hover(|s| s.bg(rgb(SUBTLE)).text_color(rgb(INK)))
+                        s.hover(|s| s.bg(rgb(0xeaeaea)).text_color(rgb(INK)))
                     })
                     .child(div().text_size(px(19.)).child(icon))
                     .child(
@@ -890,7 +891,7 @@ impl Workbench {
                     .rounded(px(10.))
                     .border_1()
                     .border_dashed()
-                    .border_color(rgb(LINE_STRONG))
+                    .border_color(rgb(FAINT))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -899,7 +900,7 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(30.))
-                            .text_color(rgb(ACCENT_LINE))
+                            .text_color(rgb(FAINT))
                             .child(if empty { "+" } else { "∅" }),
                     )
                     .child(if empty {
@@ -922,10 +923,12 @@ impl Workbench {
         for j in visible {
             let active = self.selected == Some(j.id);
             let id = j.id;
-            let status_color = match j.state {
-                State::Done => OK,
-                State::Failed => ERR,
-                State::Running => ACCENT,
+            let status_color = match (j.state, active) {
+                (State::Done, true) => 0x8bc4a3,
+                (State::Done, false) => OK,
+                (State::Failed, _) => 0xcd6c6c,
+                (_, true) => 0xb6b6b6,
+                (State::Running, false) => INK,
                 _ => MUTED,
             };
             list = list.child(
@@ -939,9 +942,10 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .bg(rgb(if active { ACCENT_SOFT } else { SURFACE }))
+                    .bg(rgb(if active { ACCENT } else { SURFACE }))
+                    .text_color(rgb(if active { ON_ACCENT } else { INK }))
                     .border_1()
-                    .border_color(rgb(if active { ACCENT_LINE } else { LINE }))
+                    .border_color(rgb(if active { ACCENT } else { LINE }))
                     .when(!active, |s| s.hover(|s| s.border_color(rgb(LINE_STRONG))))
                     .child(
                         div()
@@ -953,7 +957,7 @@ impl Workbench {
                                     .w(px(18.))
                                     .flex_shrink_0()
                                     .text_size(px(15.))
-                                    .text_color(rgb(if active { ACCENT } else { MUTED }))
+                                    .text_color(rgb(if active { ON_ACCENT_MUTED } else { MUTED }))
                                     .child(icon(&j.path)),
                             )
                             .child(
@@ -974,7 +978,7 @@ impl Workbench {
                             .justify_between()
                             .gap(px(8.))
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(if active { ON_ACCENT_MUTED } else { MUTED }))
                             .child(div().min_w_0().truncate().child(format!(
                                     "{}  ·  {}{}",
                                     extension(&j.path),
@@ -1001,8 +1005,12 @@ impl Workbench {
                                 .h(px(3.))
                                 .rounded_full()
                                 .overflow_hidden()
-                                .bg(rgb(LINE))
-                                .child(div().h_full().w(relative(j.progress)).bg(rgb(ACCENT))),
+                                .bg(rgb(if active { 0x555555 } else { LINE }))
+                                .child(div().h_full().w(relative(j.progress)).bg(rgb(if active {
+                                    ON_ACCENT
+                                } else {
+                                    INK
+                                }))),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1023,7 +1031,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style.bg(rgb(ACCENT_SOFT)).border_color(rgb(ACCENT_LINE))
+                style.bg(rgb(BG)).border_color(rgb(LINE_STRONG))
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.import(paths.paths().to_vec(), cx);
@@ -1997,10 +2005,7 @@ impl Workbench {
                                 .p(px(14.))
                                 .rounded(px(6.))
                                 .bg(rgb(SUBTLE))
-                                .border_1()
-                                .border_color(rgb(LINE))
                                 .text_size(px(11.))
-                                .text_color(rgb(TEXT_2))
                                 .child(command),
                         ));
                         page = page.child(div().flex().child(
@@ -2073,16 +2078,14 @@ impl Workbench {
                     .px(px(14.))
                     .py(px(10.))
                     .rounded(px(8.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(SUBTLE))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .child(
                         div()
                             .text_size(px(16.))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(MUTED))
                             .child(icon(&j.path)),
                     )
                     .child(
@@ -2106,9 +2109,7 @@ impl Workbench {
                 .px(px(14.))
                 .py(px(10.))
                 .rounded(px(8.))
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(LINE))
+                .bg(rgb(SUBTLE))
                 .text_size(px(12.))
                 .text_color(rgb(TEXT_2))
                 .child("还没有文件。先在左侧添加媒体，再选择输出参数。"),
@@ -2123,8 +2124,6 @@ impl Workbench {
                     .py(px(10.))
                     .rounded(px(8.))
                     .bg(rgb(ERR_SOFT))
-                    .border_1()
-                    .border_color(rgb(ERR))
                     .text_size(px(11.))
                     .text_color(rgb(ERR))
                     .child(
@@ -2241,7 +2240,7 @@ impl Workbench {
                                                     .text_color(rgb(if self.message_error {
                                                         ERR
                                                     } else {
-                                                        TEXT_2
+                                                        MUTED
                                                     }))
                                                     .child(status),
                                             )
@@ -2399,7 +2398,7 @@ impl ClickIf for Stateful<Div> {
 fn button(id: &'static str, label: &str, primary: bool, disabled: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(34.))
+        .h(px(36.))
         .px(px(14.))
         .flex_shrink_0()
         .rounded(px(6.))
@@ -2407,22 +2406,17 @@ fn button(id: &'static str, label: &str, primary: bool, disabled: bool) -> State
         .items_center()
         .justify_center()
         .text_size(px(12.))
-        .font_weight(if primary {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
         .bg(rgb(if primary { ACCENT } else { SURFACE }))
         .text_color(rgb(if primary { ON_ACCENT } else { INK }))
         .border_1()
-        .border_color(rgb(if primary { ACCENT } else { LINE_STRONG }))
-        .when(disabled, |s| s.opacity(0.45))
+        .border_color(rgb(if primary { ACCENT } else { LINE }))
+        .when(disabled, |s| s.opacity(0.38))
         .when(!disabled, |s| {
             s.cursor_pointer().hover(|s| {
                 if primary {
                     s.bg(rgb(ACCENT_HOVER)).border_color(rgb(ACCENT_HOVER))
                 } else {
-                    s.bg(rgb(SUBTLE))
+                    s.bg(rgb(HOVER))
                 }
             })
         })
@@ -2431,25 +2425,21 @@ fn button(id: &'static str, label: &str, primary: bool, disabled: bool) -> State
 fn chip(id: String, label: impl Into<String>, active: bool, disabled: bool) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
-        .h(px(30.))
-        .min_w(px(52.))
+        .h(px(32.))
+        .min_w(px(53.))
         .px(px(12.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .text_size(px(12.))
-        .bg(rgb(if active { ACCENT_SOFT } else { SURFACE }))
-        .text_color(rgb(if active { ACCENT } else { TEXT_2 }))
-        .when(active, |s| s.font_weight(FontWeight::MEDIUM))
+        .rounded(px(5.))
+        .text_size(px(11.))
+        .bg(rgb(if active { ACCENT } else { 0xf7f7f7 }))
+        .text_color(rgb(if active { ON_ACCENT } else { TEXT_2 }))
         .border_1()
-        .border_color(rgb(if active { ACCENT_LINE } else { LINE }))
-        .when(disabled, |s| s.opacity(0.45))
+        .border_color(rgb(if active { ACCENT } else { 0xf0f0f0 }))
+        .when(disabled, |s| s.opacity(0.5))
         .when(!disabled, |s| {
-            s.cursor_pointer().hover(|s| {
-                s.border_color(rgb(if active { ACCENT } else { LINE_STRONG }))
-                    .text_color(rgb(if active { ACCENT } else { INK }))
-            })
+            s.cursor_pointer().hover(|s| s.border_color(rgb(0xa0a0a0)))
         })
         .child(label.into())
 }
@@ -2462,12 +2452,12 @@ fn text_button(id: &'static str, label: &str, disabled: bool) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
-        .text_color(rgb(TEXT_2))
-        .when(disabled, |s| s.opacity(0.4))
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .when(disabled, |s| s.opacity(0.35))
         .when(!disabled, |s| {
             s.cursor_pointer()
-                .hover(|s| s.bg(rgb(SUBTLE)).text_color(rgb(INK)))
+                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(INK)))
         })
         .child(label.to_string())
 }
@@ -2479,8 +2469,7 @@ fn section(title: &str, content: Div) -> Div {
         .child(
             div()
                 .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(INK))
+                .font_weight(FontWeight::MEDIUM)
                 .child(title.to_string()),
         )
         .child(content)

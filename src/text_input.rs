@@ -7,19 +7,16 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, rgb, rgba, size,
+    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size, white,
 };
 
 use unicode_segmentation::*;
 
-// Colours match the warm palette in app.rs.
-const SURFACE: u32 = 0xfffdf8;
-const LINE: u32 = 0xe5ddd0;
-const LINE_STRONG: u32 = 0xcdbfa8;
-const FOCUS: u32 = 0xa88661;
-const PLACEHOLDER: u32 = 0xa89c8c;
-const CURSOR: u32 = 0x7a5a3a;
-const SELECTION: u32 = 0x7a5a3a38;
+// Original neutral input colours; only the focus border is new.
+const LINE: u32 = 0xe6e6e6;
+const LINE_STRONG: u32 = 0xcfcfcf;
+const FOCUS: u32 = 0x8a8a8a;
+const SELECTION: u32 = 0x3311ff30;
 
 actions!(
     text_input,
@@ -520,7 +517,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(PLACEHOLDER).into())
+            (input.placeholder.clone(), hsla(0., 0., 0., 0.2))
         } else {
             (content, style.color)
         };
@@ -588,9 +585,9 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(left + cursor_pos, bounds.top()),
-                        size(px(1.5), bounds.bottom() - bounds.top()),
+                        size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(CURSOR),
+                    gpui::blue(),
                 )),
             )
         } else {
@@ -690,15 +687,15 @@ impl Render for TextInput {
             .when(!focused, |s| s.hover(|s| s.border_color(rgb(LINE_STRONG))))
             .rounded(px(6.))
             .overflow_hidden()
-            .line_height(px(22.))
-            .text_size(px(13.))
+            .line_height(px(24.))
+            .text_size(px(14.))
             .child(
                 div()
-                    .h(px(34.))
+                    .h(px(36.))
                     .w_full()
                     .px(px(10.))
-                    .py(px(5.))
-                    .bg(rgb(SURFACE))
+                    .py(px(6.))
+                    .bg(white())
                     .child(TextElement { input: cx.entity() }),
             )
     }
