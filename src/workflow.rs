@@ -347,8 +347,14 @@ fn publish(temp: &Path, input: &Path, s: &Settings, tag: &str) -> Result<PathBuf
             format!("{stem}_{tag}_{n}.{}", s.format)
         };
         let p = s.output_dir.join(name);
+        // `create_new` reserves the name without overwriting anything; the verified temp file
+        // (same folder, same volume) then replaces the empty placeholder in one rename, so a
+        // half-written output is never visible under the final name and data is not copied twice.
         match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(mut f) => {
+                if fs::rename(temp, &p).is_ok() {
+                    return Ok(p);
+                }
                 let copy = fs::File::open(temp).and_then(|mut src| std::io::copy(&mut src, &mut f));
                 drop(f);
                 if let Err(e) = copy {
@@ -622,6 +628,35 @@ fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publish_moves_verified_output_without_overwriting() {
+        let root = std::env::temp_dir().join(format!(
+            "fw-publish-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let s = Settings {
+            format: "mp4".into(),
+            output_dir: root.clone(),
+            ..Default::default()
+        };
+        fs::write(root.join("clip_converted.mp4"), b"existing").unwrap();
+        let temp = root.join("output.mp4");
+        fs::write(&temp, b"new output").unwrap();
+        let p = publish(&temp, Path::new("clip.mov"), &s, "converted").unwrap();
+        assert_eq!(p.file_name().unwrap(), "clip_converted_1.mp4");
+        assert_eq!(fs::read(&p).unwrap(), b"new output");
+        assert_eq!(
+            fs::read(root.join("clip_converted.mp4")).unwrap(),
+            b"existing"
+        );
+        assert!(!temp.exists(), "temp output should be moved, not copied");
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn ignores_inactive_attachments() {
         let missing = PathBuf::from("__nonexistent_format_workbench_asset_9e03.png");

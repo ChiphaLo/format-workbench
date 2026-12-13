@@ -186,6 +186,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .or_else(|| dirs.into_iter().map(|p| p.join(&exe)).find(|p| p.is_file()))
 }
 pub fn hidden(exe: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(exe);
     #[cfg(windows)]
     {

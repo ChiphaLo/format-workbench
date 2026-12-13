@@ -14,10 +14,25 @@ use std::{
     },
     time::Duration,
 };
-const INK: u32 = 0x171717;
-const MUTED: u32 = 0x858585;
+// Original neutral palette: black, white and greys; selection is solid black.
+const BG: u32 = 0xf5f5f5;
+const PANEL: u32 = 0xffffff;
+const SURFACE: u32 = 0xffffff;
+const SUBTLE: u32 = 0xf6f6f6;
+const HOVER: u32 = 0xf3f3f3;
 const LINE: u32 = 0xe9e9e9;
-const GREEN: u32 = 0x368061;
+const LINE_STRONG: u32 = 0xababab;
+const FAINT: u32 = 0xc7c7c7;
+const INK: u32 = 0x171717;
+const TEXT_2: u32 = 0x656565;
+const MUTED: u32 = 0x858585;
+const ACCENT: u32 = 0x171717;
+const ACCENT_HOVER: u32 = 0x383838;
+const ON_ACCENT: u32 = 0xffffff;
+const ON_ACCENT_MUTED: u32 = 0xaaaaaa;
+const OK: u32 = 0x368061;
+const ERR: u32 = 0xb34b4b;
+const ERR_SOFT: u32 = 0xfbf0f0;
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Waiting,
@@ -61,6 +76,20 @@ impl Job {
         }
     }
 }
+/// Small tooltip view used for hover hints.
+struct Hint(&'static str);
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(5.))
+            .bg(rgb(INK))
+            .text_color(rgb(ON_ACCENT))
+            .text_size(px(11.))
+            .child(self.0)
+    }
+}
 pub struct Workbench {
     jobs: Vec<Job>,
     next_id: usize,
@@ -78,6 +107,7 @@ pub struct Workbench {
     running: bool,
     importing: bool,
     message: String,
+    message_error: bool,
     receiver: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
     poll: Task<()>,
@@ -128,6 +158,7 @@ impl Workbench {
             running: false,
             importing: false,
             message: String::new(),
+            message_error: false,
             receiver: None,
             cancel: Arc::new(AtomicBool::new(false)),
             poll,
@@ -147,7 +178,7 @@ impl Workbench {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(encoders) => this.available_encoders = Some(encoders),
-                        Err(e) => this.message = e.to_string(),
+                        Err(e) => this.fail(e.to_string()),
                     }
                     cx.notify();
                 });
@@ -159,12 +190,20 @@ impl Workbench {
         }
         this
     }
+    fn info(&mut self, text: impl Into<String>) {
+        self.message = text.into();
+        self.message_error = false;
+    }
+    fn fail(&mut self, text: impl Into<String>) {
+        self.message = text.into();
+        self.message_error = true;
+    }
     fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.running || self.importing {
             return;
         }
         self.importing = true;
-        self.message = "正在读取媒体…".into();
+        self.info("正在读取媒体…");
         cx.notify();
         let tools = self.tools.clone();
         cx.spawn(async move |this, cx| {
@@ -211,11 +250,12 @@ impl Workbench {
                     count += 1;
                 }
                 this.importing = false;
-                this.message = if count == 0 {
-                    "没有新的可支持媒体文件".into()
+                if count == 0 {
+                    this.fail("没有新的可支持媒体文件");
                 } else {
-                    format!("已添加 {count} 个文件")
-                };
+                    this.info(format!("已添加 {count} 个文件"));
+                    this.ensure_usable_format(cx);
+                }
                 cx.notify();
             });
         })
@@ -257,7 +297,7 @@ impl Workbench {
             }
             Ok(Err(e)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.message = format!("文件选择失败：{e}");
+                    this.fail(format!("文件选择失败：{e}"));
                     cx.notify();
                 });
             }
@@ -403,15 +443,14 @@ impl Workbench {
             return;
         }
         let Some(tools) = self.tools.clone() else {
-            self.message =
-                "未找到 FFmpeg / ffprobe。请放到程序旁的 tools 文件夹，或加入 PATH。".into();
+            self.fail("未找到 FFmpeg / ffprobe。请放到程序旁的 tools 文件夹，或加入 PATH。");
             cx.notify();
             return;
         };
         let settings = match self.read_settings(cx) {
             Ok(s) => s,
             Err(e) => {
-                self.message = e.to_string();
+                self.fail(e.to_string());
                 cx.notify();
                 return;
             }
@@ -419,7 +458,7 @@ impl Workbench {
         let operation = match self.read_operation(cx) {
             Ok(op) => op,
             Err(e) => {
-                self.message = e.to_string();
+                self.fail(e.to_string());
                 cx.notify();
                 return;
             }
@@ -430,14 +469,23 @@ impl Workbench {
                 .iter()
                 .any(|j| j.state != State::Done && j.settings.is_some())
         {
-            self.message = "组合工具使用当前参数；请先解除各任务的固定参数。".into();
+            self.fail("组合工具使用当前参数；请先解除各任务的固定参数。");
             cx.notify();
             return;
         }
+        if let Some(reason) = self.format_blocker(&settings.format) {
+            self.fail(format!(
+                "不能输出 {}：{reason}",
+                settings.format.to_uppercase()
+            ));
+            cx.notify();
+            return;
+        }
+        let skipped = self.skipped_jobs();
         let jobs = self
             .jobs
             .iter()
-            .filter(|j| j.state != State::Done)
+            .filter(|j| j.state != State::Done && !skipped.iter().any(|(id, _)| *id == j.id))
             .map(|j| {
                 (
                     j.id,
@@ -446,18 +494,28 @@ impl Workbench {
                 )
             })
             .collect::<Vec<_>>();
+        if jobs.is_empty() && !skipped.is_empty() {
+            self.fail(format!(
+                "队列里的文件都不能转成 {}：{}",
+                settings.format.to_uppercase(),
+                skipped[0].1
+            ));
+            cx.notify();
+            return;
+        }
         if jobs.is_empty() {
-            self.message = "请先添加文件；已完成任务不会重复转换。".into();
+            self.fail("请先添加文件；已完成任务不会重复转换。");
             cx.notify();
             return;
         }
         self.settings = settings.clone();
         if let Err(e) = save_settings(&settings) {
-            self.message = format!("无法保存设置：{e}");
+            self.fail(format!("无法保存设置：{e}"));
             cx.notify();
             return;
         }
         self.batch_ids = jobs.iter().map(|j| j.0).collect();
+        self.batch_ids.extend(skipped.iter().map(|(id, _)| *id));
         for j in &mut self.jobs {
             if self.batch_ids.contains(&j.id) {
                 j.state = State::Waiting;
@@ -466,13 +524,17 @@ impl Workbench {
                 j.output = None;
                 j.output_count = 0;
             }
+            if let Some((_, reason)) = skipped.iter().find(|(id, _)| *id == j.id) {
+                j.state = State::Failed;
+                j.error = format!("已跳过：{reason}");
+            }
         }
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         self.running = true;
-        self.message = "正在转换…".into();
+        self.info("正在转换…");
         std::thread::spawn(move || crate::workflow::run(tools, jobs, operation, cancel, tx));
         cx.notify();
     }
@@ -490,16 +552,21 @@ impl Workbench {
                 Event::Finished => {
                     self.running = false;
                     self.receiver = None;
-                    self.message = if self.cancel.load(Ordering::Relaxed) {
-                        "转换已停止；未开始的任务已保留。".into()
+                    if self.cancel.load(Ordering::Relaxed) {
+                        self.info("转换已停止；未开始的任务已保留。");
                     } else {
                         let done = self
                             .jobs
                             .iter()
                             .filter(|j| self.batch_ids.contains(&j.id) && j.state == State::Done)
                             .count();
-                        format!("本次转换完成：成功 {done} / {}", self.batch_ids.len())
-                    };
+                        let text = format!("本次转换完成：成功 {done} / {}", self.batch_ids.len());
+                        if done < self.batch_ids.len() {
+                            self.fail(text);
+                        } else {
+                            self.info(text);
+                        }
+                    }
                 }
                 Event::Started(id, info) => {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
@@ -529,7 +596,7 @@ impl Workbench {
                     }
                 }
                 Event::Phase(label) => {
-                    self.message = label;
+                    self.info(label);
                 }
                 Event::Failed(id, e) => {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
@@ -556,7 +623,7 @@ impl Workbench {
             self.jobs.retain(|j| Some(j.id) != self.selected);
         }
         self.selected = self.jobs.first().map(|j| j.id);
-        self.message.clear();
+        self.info("");
         cx.notify();
     }
     fn open_output(&mut self, cx: &mut Context<Self>) {
@@ -569,7 +636,7 @@ impl Workbench {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(self.fields["output"].read(cx).content.as_str()));
         if !p.is_dir() {
-            self.message = "输出文件夹尚未创建；完成首次转换后可打开。".into();
+            self.fail("输出文件夹尚未创建；完成首次转换后可打开。");
             cx.notify();
             return;
         }
@@ -580,7 +647,7 @@ impl Workbench {
         #[cfg(all(not(windows), not(target_os = "macos")))]
         let result = core::hidden(Path::new("xdg-open")).arg(&p).spawn();
         if let Err(e) = result {
-            self.message = e.to_string();
+            self.fail(e.to_string());
             cx.notify();
         }
     }
@@ -631,10 +698,10 @@ impl Workbench {
             Ok(s) => {
                 if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == self.selected) {
                     j.settings = Some(s);
-                    self.message = "已为选中任务固定完整参数".into();
+                    self.info("已为选中任务固定完整参数");
                 }
             }
-            Err(e) => self.message = e.to_string(),
+            Err(e) => self.fail(e.to_string()),
         }
         cx.notify();
     }
@@ -696,10 +763,13 @@ impl Workbench {
             }
             Ok(())
         })();
-        self.message = match result {
-            Ok(()) => format!("预设「{name}」已{}", if save { "保存" } else { "载入" }),
-            Err(e) => e.to_string(),
-        };
+        match result {
+            Ok(()) => self.info(format!(
+                "预设「{name}」已{}",
+                if save { "保存" } else { "载入" }
+            )),
+            Err(e) => self.fail(e.to_string()),
+        }
         cx.notify();
     }
     fn rail(&self, cx: &mut Context<Self>) -> Div {
@@ -707,82 +777,115 @@ impl Workbench {
             .w(px(76.))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(0xf5f5f5))
+            .bg(rgb(BG))
             .border_r_1()
             .border_color(rgb(LINE))
             .flex()
             .flex_col()
             .items_center()
-            .py(px(24.))
-            .gap(px(10.))
+            .py(px(20.))
+            .gap(px(6.))
             .child(
                 div()
-                    .size(px(38.))
-                    .bg(rgb(INK))
-                    .rounded(px(11.))
+                    .size(px(36.))
+                    .bg(rgb(ACCENT))
+                    .rounded(px(9.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgb(ON_ACCENT))
                     .text_size(px(13.))
                     .font_weight(FontWeight::BOLD)
                     .child("fw"),
             )
-            .child(div().h(px(23.)));
+            .child(div().h(px(18.)));
         for (i, (icon, label)) in [("▦", "全部"), ("▷", "视频"), ("♫", "音频"), ("▧", "图片")]
             .into_iter()
             .enumerate()
         {
+            let active = self.filter == i;
+            let count = self
+                .jobs
+                .iter()
+                .filter(|j| i == 0 || kind(&j.path) == i)
+                .count();
             rail = rail.child(
                 div()
                     .id(("nav", i))
-                    .w(px(56.))
-                    .h(px(60.))
-                    .rounded(px(9.))
+                    .w(px(58.))
+                    .h(px(58.))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(3.))
-                    .bg(rgb(if self.filter == i { INK } else { 0xf5f5f5 }))
-                    .text_color(rgb(if self.filter == i { 0xffffff } else { MUTED }))
-                    .hover(|s| s.bg(rgb(if self.filter == i { INK } else { 0xeaeaea })))
-                    .child(div().text_size(px(22.)).child(icon))
-                    .child(div().text_size(px(10.)).child(label))
+                    .gap(px(2.))
+                    .bg(rgb(if active { ACCENT } else { BG }))
+                    .text_color(rgb(if active { ON_ACCENT } else { MUTED }))
+                    .when(!active, |s| {
+                        s.hover(|s| s.bg(rgb(0xeaeaea)).text_color(rgb(INK)))
+                    })
+                    .child(div().text_size(px(19.)).child(icon))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .when(active, |s| s.font_weight(FontWeight::MEDIUM))
+                            .child(if count > 0 {
+                                format!("{label} {count}")
+                            } else {
+                                label.to_string()
+                            }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = i;
                         cx.notify();
                     })),
             );
         }
+        let ok = self.tools.is_some();
         rail.child(div().flex_1())
             .child(
                 div()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(rgb(if self.tools.is_some() {
-                        GREEN
-                    } else {
-                        0xc45454
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(9.))
-                    .text_color(rgb(MUTED))
-                    .child("FFmpeg"),
+                    .id("ffmpeg-status")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(5.))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            Hint(if ok {
+                                "已找到 FFmpeg 与 ffprobe"
+                            } else {
+                                "未找到 FFmpeg：放到程序旁的 tools 文件夹，或加入 PATH"
+                            })
+                        })
+                        .into()
+                    })
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(rgb(if ok { OK } else { ERR })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(MUTED))
+                            .child("FFmpeg"),
+                    ),
             )
             .child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(0xaaaaaa))
-                    .mt(px(10.))
+                    .text_color(rgb(MUTED))
+                    .mt(px(8.))
                     .child(env!("CARGO_PKG_VERSION")),
             )
     }
     fn queue(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.running || self.importing;
+        let has_selection = self.selected.is_some();
         let query = self.search.read(cx).content.to_lowercase();
         let visible = self
             .jobs
@@ -798,57 +901,89 @@ impl Workbench {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(16.))
-            .py(px(8.))
+            .py(px(6.))
             .flex()
             .flex_col()
-            .gap(px(7.));
+            .gap(px(6.));
         if visible.is_empty() {
+            let empty = self.jobs.is_empty();
             list = list.child(
                 div()
-                    .mt(px(88.))
+                    .mt(px(56.))
+                    .mx(px(8.))
+                    .py(px(36.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(FAINT))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(14.))
-                    .text_color(rgb(MUTED))
+                    .gap(px(8.))
+                    .text_color(rgb(TEXT_2))
                     .child(
                         div()
-                            .text_size(px(40.))
-                            .text_color(rgb(0xc7c7c7))
-                            .child("+"),
+                            .text_size(px(30.))
+                            .text_color(rgb(FAINT))
+                            .child(if empty { "+" } else { "∅" }),
                     )
-                    .child(if self.jobs.is_empty() {
-                        "把待转换的文件放进来"
+                    .child(if empty {
+                        "把文件或文件夹拖到这里"
                     } else {
                         "没有匹配的文件"
                     })
-                    .child(div().text_size(px(11.)).child("视频、音频与图像")),
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(if empty {
+                                "或点上方「添加文件」，支持视频、音频与图像"
+                            } else {
+                                "换个关键词，或切换左侧分类"
+                            }),
+                    ),
             );
         }
         for j in visible {
             let active = self.selected == Some(j.id);
             let id = j.id;
+            let status_color = match (j.state, active) {
+                (State::Done, true) => 0x8bc4a3,
+                (State::Done, false) => OK,
+                (State::Failed, _) => 0xcd6c6c,
+                (_, true) => 0xb6b6b6,
+                (State::Running, false) => INK,
+                _ => MUTED,
+            };
             list = list.child(
                 div()
                     .id(("job", id))
                     .w_full()
-                    .p(px(15.))
+                    .px(px(14.))
+                    .py(px(12.))
                     .rounded(px(8.))
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .bg(rgb(if active { INK } else { 0xffffff }))
+                    .gap(px(8.))
+                    .bg(rgb(if active { ACCENT } else { SURFACE }))
+                    .text_color(rgb(if active { ON_ACCENT } else { INK }))
                     .border_1()
-                    .border_color(rgb(if active { INK } else { LINE }))
-                    .text_color(rgb(if active { 0xffffff } else { INK }))
-                    .hover(|s| s.border_color(rgb(0xababab)))
+                    .border_color(rgb(if active { ACCENT } else { LINE }))
+                    .when(!active, |s| s.hover(|s| s.border_color(rgb(LINE_STRONG))))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(9.))
-                            .child(div().text_size(px(18.)).child(icon(&j.path)))
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(18.))
+                                    .flex_shrink_0()
+                                    .text_size(px(15.))
+                                    .text_color(rgb(if active { ON_ACCENT_MUTED } else { MUTED }))
+                                    .child(icon(&j.path)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -861,41 +996,45 @@ impl Workbench {
                     )
                     .child(
                         div()
+                            .pl(px(26.))
                             .flex()
+                            .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .text_size(px(11.))
-                            .text_color(rgb(if active { 0xaaaaaa } else { MUTED }))
-                            .child(format!(
-                                "{}  ·  {}{}",
-                                extension(&j.path),
-                                bytes(j.info.size),
-                                j.settings
-                                    .as_ref()
-                                    .map(|s| format!("  ·  固定 {}", s.format.to_uppercase()))
-                                    .unwrap_or_default()
-                            ))
+                            .text_color(rgb(if active { ON_ACCENT_MUTED } else { MUTED }))
+                            .child(div().min_w_0().truncate().child(format!(
+                                    "{}  ·  {}{}",
+                                    extension(&j.path),
+                                    bytes(j.info.size),
+                                    j.settings
+                                        .as_ref()
+                                        .map(|s| format!("  ·  固定 {}", s.format.to_uppercase()))
+                                        .unwrap_or_default()
+                                )))
                             .child(
                                 div()
-                                    .text_color(rgb(if j.state == State::Done {
-                                        if active { 0x8bc4a3 } else { GREEN }
-                                    } else if j.state == State::Failed {
-                                        0xcd6c6c
-                                    } else if active {
-                                        0xb6b6b6
-                                    } else {
-                                        MUTED
-                                    }))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(status_color))
+                                    .when(j.state != State::Waiting, |s| {
+                                        s.font_weight(FontWeight::MEDIUM)
+                                    })
                                     .child(j.status()),
                             ),
                     )
                     .when(j.state == State::Running, |el| {
                         el.child(
                             div()
+                                .ml(px(26.))
                                 .h(px(3.))
-                                .w_full()
                                 .rounded_full()
-                                .bg(rgb(0x555555))
-                                .child(div().h_full().w(relative(j.progress)).bg(rgb(0xffffff))),
+                                .overflow_hidden()
+                                .bg(rgb(if active { 0x555555 } else { LINE }))
+                                .child(div().h_full().w(relative(j.progress)).bg(rgb(if active {
+                                    ON_ACCENT
+                                } else {
+                                    INK
+                                }))),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -904,30 +1043,39 @@ impl Workbench {
                     })),
             );
         }
+        let can_edit = !busy && has_selection;
+        let grid_row = || div().flex().gap(px(4.));
         div()
             .w(px(330.))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(0xffffff))
+            .bg(rgb(PANEL))
             .border_r_1()
             .border_color(rgb(LINE))
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.bg(rgb(BG)).border_color(rgb(LINE_STRONG))
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.import(paths.paths().to_vec(), cx);
+            }))
             .child(
                 div()
-                    .p(px(24.))
-                    .pb(px(14.))
+                    .px(px(20.))
+                    .pt(px(22.))
+                    .pb(px(12.))
                     .flex()
                     .flex_col()
-                    .gap(px(18.))
+                    .gap(px(14.))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_baseline()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(19.))
+                                    .text_size(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("转换队列"),
                             )
@@ -935,80 +1083,106 @@ impl Workbench {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(MUTED))
-                                    .child(format!("{:02}", self.jobs.len())),
+                                    .child(format!("{} 项", self.jobs.len())),
                             ),
                     )
-                    .child(self.search.clone())
                     .child(
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(button("add", "+ 添加文件", true, busy).flex_1().on_click(
-                                cx.listener(|this, _, _, cx| this.pick(false, false, cx)),
-                            ))
-                            .child(button("folder", "文件夹", false, busy).on_click(
-                                cx.listener(|this, _, _, cx| this.pick(true, false, cx)),
-                            )),
-                    ),
+                            .child(
+                                button("add", "+ 添加文件", false, busy)
+                                    .flex_1()
+                                    .on_click_if(
+                                        !busy,
+                                        cx.listener(|this, _, _, cx| this.pick(false, false, cx)),
+                                    ),
+                            )
+                            .child(
+                                button("folder", "+ 文件夹", false, busy)
+                                    .flex_1()
+                                    .on_click_if(
+                                        !busy,
+                                        cx.listener(|this, _, _, cx| this.pick(true, false, cx)),
+                                    ),
+                            ),
+                    )
+                    .child(self.search.clone()),
             )
             .child(list)
             .child(
                 div()
-                    .px(px(24.))
-                    .py(px(16.))
+                    .px(px(16.))
+                    .py(px(10.))
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(2.))
                     .child(
-                        div()
-                            .flex()
-                            .justify_between()
+                        grid_row()
+                            .child(text_button("up", "↑ 上移", !can_edit).flex_1().on_click_if(
+                                can_edit,
+                                cx.listener(|this, _, _, cx| this.move_selected(-1, cx)),
+                            ))
                             .child(
-                                text_button("up", "↑ 上移", busy).on_click(
-                                    cx.listener(|this, _, _, cx| this.move_selected(-1, cx)),
-                                ),
+                                text_button("down", "↓ 下移", !can_edit)
+                                    .flex_1()
+                                    .on_click_if(
+                                        can_edit,
+                                        cx.listener(|this, _, _, cx| this.move_selected(1, cx)),
+                                    ),
                             )
                             .child(
-                                text_button("down", "↓ 下移", busy).on_click(
-                                    cx.listener(|this, _, _, cx| this.move_selected(1, cx)),
-                                ),
-                            )
-                            .child(text_button("duplicate", "复制任务", busy).on_click(
-                                cx.listener(|this, _, _, cx| this.duplicate_selected(cx)),
-                            )),
+                                text_button("duplicate", "复制任务", !can_edit)
+                                    .flex_1()
+                                    .on_click_if(
+                                        can_edit,
+                                        cx.listener(|this, _, _, cx| this.duplicate_selected(cx)),
+                                    ),
+                            ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .justify_between()
+                        grid_row()
                             .child(
-                                text_button("remove", "移除选中", busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.remove(false, cx))),
+                                text_button("retry", "重新排队", !can_edit)
+                                    .flex_1()
+                                    .on_click_if(
+                                        can_edit,
+                                        cx.listener(|this, _, _, cx| this.requeue_selected(cx)),
+                                    ),
                             )
-                            .child(text_button("retry", "重新排队", busy).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    if !this.running {
-                                        if let Some(j) = this
-                                            .jobs
-                                            .iter_mut()
-                                            .find(|j| Some(j.id) == this.selected)
-                                        {
-                                            j.state = State::Waiting;
-                                            j.progress = 0.;
-                                            j.error.clear();
-                                            cx.notify();
-                                        }
-                                    }
-                                },
-                            )))
                             .child(
-                                text_button("clear", "清空队列", busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.remove(true, cx))),
+                                text_button("remove", "移除选中", !can_edit)
+                                    .flex_1()
+                                    .on_click_if(
+                                        can_edit,
+                                        cx.listener(|this, _, _, cx| this.remove(false, cx)),
+                                    ),
+                            )
+                            .child(
+                                text_button("clear", "清空队列", busy || self.jobs.is_empty())
+                                    .flex_1()
+                                    .on_click_if(
+                                        !busy && !self.jobs.is_empty(),
+                                        cx.listener(|this, _, _, cx| this.remove(true, cx)),
+                                    ),
                             ),
                     ),
             )
+    }
+    fn requeue_selected(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.importing {
+            return;
+        }
+        if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == self.selected) {
+            j.state = State::Waiting;
+            j.progress = 0.;
+            j.error.clear();
+            j.output = None;
+            j.output_count = 0;
+            cx.notify();
+        }
     }
     fn field(&self, key: &'static str, label: &str) -> Div {
         let input = div()
@@ -1091,6 +1265,99 @@ impl Workbench {
             }
         }))
     }
+    /// Pending files that a format would be applied to, with their effective format.
+    fn pending_jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| j.state != State::Done)
+    }
+    /// `Some(reason)` when no pending file (or the operation itself) can produce `format`.
+    /// Mixed queues keep a format available while at least one file can use it.
+    fn format_blocker(&self, format: &str) -> Option<&'static str> {
+        if let Some(reason) = operation_blocker(self.operation, format) {
+            return Some(reason);
+        }
+        if (1..=3).contains(&self.operation) {
+            return self
+                .pending_jobs()
+                .enumerate()
+                .find_map(|(i, j)| group_input_blocker(self.operation, &j.info, i, format));
+        }
+        let mut reasons = self
+            .pending_jobs()
+            .filter(|j| j.settings.is_none())
+            .map(|j| convert_blocker(source(&j.path, &j.info), &j.info, format))
+            .peekable();
+        reasons.peek()?;
+        let mut first = None;
+        for r in reasons {
+            match r {
+                None => return None,
+                Some(r) => first = first.or(Some(r)),
+            }
+        }
+        first
+    }
+    /// Files that will be skipped with the current format, for the hint under the format chips.
+    fn skipped_jobs(&self) -> Vec<(usize, &'static str)> {
+        if (1..=3).contains(&self.operation) {
+            return Vec::new();
+        }
+        self.pending_jobs()
+            .filter_map(|j| {
+                let format = j
+                    .settings
+                    .as_ref()
+                    .map(|s| s.format.as_str())
+                    .unwrap_or(&self.settings.format);
+                convert_blocker(source(&j.path, &j.info), &j.info, format).map(|r| (j.id, r))
+            })
+            .collect()
+    }
+    /// After the queue or operation changes, move off a format that nothing can use.
+    fn ensure_usable_format(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.format_blocker(&self.settings.format.clone()).is_none() {
+            return;
+        }
+        let preferred = ["mp4", "mp3", "png", "gif"];
+        let next = preferred
+            .into_iter()
+            .chain(crate::settings::VIDEO_FORMATS.iter().copied())
+            .chain(crate::settings::AUDIO_FORMATS.iter().copied())
+            .chain(crate::settings::IMAGE_FORMATS.iter().copied())
+            .find(|f| self.format_blocker(f).is_none());
+        if let Some(f) = next {
+            let old = self.settings.format.to_uppercase();
+            self.switch_format(f, cx);
+            self.info(format!(
+                "{old} 不适用于当前文件，已改为 {}",
+                f.to_uppercase()
+            ));
+        }
+    }
+    /// Switch the output container. When the other fields currently fail validation,
+    /// only the fields that `set_format` resets are rewritten, so unsaved edits survive.
+    fn switch_format(&mut self, format: &str, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        match self.read_settings(cx) {
+            Ok(mut s) => {
+                s.set_format(format);
+                self.sync_settings(s, cx);
+            }
+            Err(_) => {
+                let before = setting_fields(&self.settings);
+                let mut s = self.settings.clone();
+                s.set_format(format);
+                for ((key, old, _), (_, new, _)) in before.into_iter().zip(setting_fields(&s)) {
+                    if old != new && key != "preset_name" && key != "split_value" {
+                        self.fields[key].update(cx, |e, cx| e.set(new, cx));
+                    }
+                }
+                self.settings = s;
+                cx.notify();
+            }
+        }
+    }
     fn sync_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
         for (key, value, _) in setting_fields(&settings) {
             if key != "preset_name" && key != "split_value" {
@@ -1141,27 +1408,29 @@ impl Workbench {
                     .child(title),
             );
             for &f in group {
-                row = row.child(
-                    chip(
-                        format!("fmt-{f}"),
-                        f.to_uppercase(),
-                        self.settings.format == f,
-                        busy,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.running {
-                            let mut s = this
-                                .read_settings(cx)
-                                .unwrap_or_else(|_| this.settings.clone());
-                            s.set_format(f);
-                            this.sync_settings(s, cx);
-                        }
-                    })),
+                let blocker = self.format_blocker(f);
+                let mut el = chip(
+                    format!("fmt-{f}"),
+                    f.to_uppercase(),
+                    self.settings.format == f,
+                    busy || blocker.is_some(),
+                )
+                .on_click_if(
+                    !busy && blocker.is_none(),
+                    cx.listener(move |this, _, _, cx| this.switch_format(f, cx)),
                 );
+                if let Some(reason) = blocker {
+                    el = el.tooltip(move |_, cx| cx.new(|_| Hint(reason)).into());
+                }
+                row = row.child(el);
             }
             formats = formats.child(row);
         }
-        let mut tabs = div().flex().flex_wrap().gap(px(6.));
+        let mut tabs = div()
+            .flex()
+            .gap(px(22.))
+            .border_b_1()
+            .border_color(rgb(LINE));
         for (i, title) in [
             "输出",
             "视频编码",
@@ -1173,17 +1442,25 @@ impl Workbench {
         .into_iter()
         .enumerate()
         {
+            let active = self.settings_tab == i as u8;
             tabs = tabs.child(
-                chip(
-                    format!("tab-{i}"),
-                    title,
-                    self.settings_tab == i as u8,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings_tab = i as u8;
-                    cx.notify();
-                })),
+                div()
+                    .id(("tab", i))
+                    .pt(px(4.))
+                    .pb(px(10.))
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(rgb(if active { ACCENT } else { SURFACE }))
+                    .text_size(px(13.))
+                    .text_color(rgb(if active { INK } else { TEXT_2 }))
+                    .when(active, |s| s.font_weight(FontWeight::MEDIUM))
+                    .cursor_pointer()
+                    .when(!active, |s| s.hover(|s| s.text_color(rgb(INK))))
+                    .child(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = i as u8;
+                        cx.notify();
+                    })),
             );
         }
         let mut page = div().flex().flex_col().gap(px(20.));
@@ -1206,6 +1483,7 @@ impl Workbench {
                             cx.listener(move |this, _, _, cx| {
                                 if !this.running {
                                     this.operation = i as u8;
+                                    this.ensure_usable_format(cx);
                                     cx.notify();
                                 }
                             }),
@@ -1232,6 +1510,25 @@ impl Workbench {
                             }
                             _ => "将各文件第一条音轨混音，按最长输入时长输出。请选择音频容器。",
                         },
+                    ));
+                }
+                let skipped = self.skipped_jobs();
+                let current_blocker = self.format_blocker(&self.settings.format);
+                if let Some(reason) = current_blocker {
+                    formats = formats.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(ERR))
+                            .child(format!("当前格式不可用：{reason}。请另选一个格式。")),
+                    );
+                } else if !skipped.is_empty() {
+                    formats = formats.child(div().text_size(px(11.)).text_color(rgb(ERR)).child(
+                        format!(
+                            "队列里有 {} 个文件不能转成 {}（{}），开始后会跳过它们。",
+                            skipped.len(),
+                            self.settings.format.to_uppercase(),
+                            skipped[0].1
+                        ),
                     ));
                 }
                 page = page.child(section("输出格式", formats));
@@ -1388,7 +1685,7 @@ impl Workbench {
                             ("buffer_size", "码率缓冲区 · kb，可选"),
                         ]));
                     }
-                    page = page.child(div().child(self.flag(
+                    page = page.child(div().flex().child(self.flag(
                         "two-pass",
                         "两遍编码（目标码率）",
                         self.settings.two_pass,
@@ -1779,45 +2076,42 @@ impl Workbench {
                     self.field_row(&[("metadata_title", "标题"), ("metadata_author", "作者")]),
                 );
                 page = page.child(self.field("metadata_comment", "备注"));
-                page = page.child(div().child(self.flag(
+                page = page.child(div().flex().child(self.flag(
                     "metadata",
                     "保留源元数据与章节",
                     self.settings.keep_metadata,
                     |s| s.keep_metadata = !s.keep_metadata,
                     cx,
                 )));
-                page = page.child(
-                    button("save-settings", "保存当前设置", false, busy).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if this.running {
-                                return;
+                let save = button("save-settings", "保存当前设置", false, busy).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.running {
+                            return;
+                        }
+                        match this.read_settings(cx).and_then(|s| {
+                            save_settings(&s)?;
+                            Ok(s)
+                        }) {
+                            Ok(s) => {
+                                this.settings = s;
+                                this.info("设置已保存");
                             }
-                            match this.read_settings(cx).and_then(|s| {
-                                save_settings(&s)?;
-                                Ok(s)
-                            }) {
-                                Ok(s) => {
-                                    this.settings = s;
-                                    this.message = "设置已保存".into();
-                                }
-                                Err(e) => this.message = e.to_string(),
-                            }
-                            cx.notify();
-                        },
-                    )),
+                            Err(e) => this.fail(e.to_string()),
+                        }
+                        cx.notify();
+                    }),
                 );
-                page = page.child(
-                    button("reset-settings", "恢复默认参数", false, busy).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if !this.running {
-                                let mut s = Settings::default();
-                                s.output_dir =
-                                    PathBuf::from(this.fields["output"].read(cx).content.as_str());
-                                this.sync_settings(s, cx);
-                            }
-                        },
-                    )),
+                let reset = button("reset-settings", "恢复默认参数", false, busy).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if !this.running {
+                            let mut s = Settings::default();
+                            s.output_dir =
+                                PathBuf::from(this.fields["output"].read(cx).content.as_str());
+                            this.sync_settings(s, cx);
+                        }
+                    }),
                 );
+                page = page.child(div().flex().gap(px(8.)).child(save).child(reset));
                 match self.parameter_preview(cx) {
                     Ok(command) => {
                         page = page.child(section(
@@ -1825,129 +2119,166 @@ impl Workbench {
                             div()
                                 .p(px(14.))
                                 .rounded(px(6.))
-                                .bg(rgb(0xf6f6f6))
+                                .bg(rgb(SUBTLE))
                                 .text_size(px(11.))
                                 .child(command),
                         ));
-                        page =
-                            page.child(button("copy-command", "复制参数", false, false).on_click(
-                                cx.listener(|this, _, _, cx| {
+                        page = page.child(div().flex().child(
+                            button("copy-command", "复制参数", false, false).on_click(cx.listener(
+                                |this, _, _, cx| {
                                     if let Ok(command) = this.parameter_preview(cx) {
                                         cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                        this.message = "已复制 FFmpeg 参数".into();
+                                        this.info("已复制 FFmpeg 参数");
                                         cx.notify();
                                     }
-                                }),
-                            ));
+                                },
+                            )),
+                        ));
                     }
                     Err(e) => {
-                        page = page.child(div().text_color(rgb(0xb34b4b)).child(e.to_string()));
+                        page = page.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ERR))
+                                .child(e.to_string()),
+                        );
                     }
                 }
             }
         }
         let selected = self.jobs.iter().find(|j| Some(j.id) == self.selected);
-        let name = selected
-            .map(|j| j.name())
-            .unwrap_or_else(|| "格式工作台".into());
-        let summary = selected
-            .map(|j| {
-                format!(
-                    "{}  ·  {}  ·  {} × {}  ·  {}",
-                    extension(&j.path),
-                    time(j.info.duration),
-                    j.info.width,
-                    j.info.height,
-                    bytes(j.info.size)
-                )
-            })
-            .unwrap_or_else(|| "添加媒体，选择输出参数。".into());
-        let header = div()
+        let scope = match selected {
+            Some(j) if j.settings.is_some() => "选中任务已固定参数，这里的修改不影响它",
+            _ if (1..=3).contains(&self.operation) => "组合任务：按队列顺序处理所有未完成文件",
+            _ => "应用于队列中所有未固定参数的任务",
+        };
+        let mut header = div()
             .px(px(30.))
-            .pt(px(24.))
-            .pb(px(18.))
+            .pt(px(22.))
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(16.))
                     .child(
                         div()
-                            .text_size(px(25.))
+                            .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(name),
+                            .child("输出设置"),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(summary),
+                            .child(scope),
                     ),
-            )
-            .child(tabs)
-            .child(div().h(px(1.)).bg(rgb(LINE)));
-        let mut content = div()
+            );
+        header = header.child(match selected {
+            Some(j) => {
+                let mut facts = vec![extension(&j.path)];
+                if j.info.duration > 0. {
+                    facts.push(time(j.info.duration));
+                }
+                if j.info.width > 0 && j.info.height > 0 {
+                    facts.push(format!("{} × {}", j.info.width, j.info.height));
+                }
+                facts.push(bytes(j.info.size));
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(SUBTLE))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(rgb(MUTED))
+                            .child(icon(&j.path)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(j.name()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(facts.join("  ·  ")),
+                    )
+            }
+            None => div()
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(SUBTLE))
+                .text_size(px(12.))
+                .text_color(rgb(TEXT_2))
+                .child("还没有文件。先在左侧添加媒体，再选择输出参数。"),
+        });
+        if let Some(j) = selected.filter(|j| j.state == State::Failed) {
+            header = header.child(
+                div()
+                    .id("job-error")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(ERR_SOFT))
+                    .text_size(px(11.))
+                    .text_color(rgb(ERR))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .mb(px(4.))
+                            .child("这个任务处理失败"),
+                    )
+                    .child(j.error.clone()),
+            );
+        }
+        header = header.child(tabs);
+        let content = div()
             .id(("settings-scroll", self.settings_tab as usize))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(30.))
-            .pt(px(6.))
+            .pt(px(20.))
             .pb(px(24.))
             .flex()
             .flex_col()
             .gap(px(22.))
-            .child(page)
-            .child(section(
-                "输出位置",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.fields["output"].clone()),
-                    )
-                    .child(
-                        button("browse", "选择", false, busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.pick(true, true, cx))),
-                    ),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child("保留源文件 · 自动避免覆盖")
-                    .child(
-                        text_button("open", "打开输出文件夹 ↗", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
-                    ),
-            );
-        if let Some(j) = selected.filter(|j| j.state == State::Failed) {
-            content = content.child(
-                div()
-                    .p(px(14.))
-                    .bg(rgb(0xfbf0f0))
-                    .rounded(px(6.))
-                    .text_size(px(11.))
-                    .text_color(rgb(0xb34b4b))
-                    .child(j.error.clone()),
-            );
-        }
+            .child(page);
         let ready = self.jobs.iter().filter(|j| j.state != State::Done).count();
+        let can_start = !self.running && !self.importing && ready > 0;
+        let status = if self.message.is_empty() {
+            if ready == 0 && self.jobs.is_empty() {
+                "队列为空".to_string()
+            } else {
+                format!("{ready} 个待转换文件")
+            }
+        } else {
+            self.message.clone()
+        };
         div()
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(rgb(0xffffff))
+            .bg(rgb(SURFACE))
             .flex()
             .flex_col()
             .child(header)
@@ -1955,9 +2286,11 @@ impl Workbench {
             .child(
                 div()
                     .px(px(30.))
-                    .py(px(18.))
+                    .pt(px(14.))
+                    .pb(px(16.))
                     .border_t_1()
                     .border_color(rgb(LINE))
+                    .bg(rgb(PANEL))
                     .flex()
                     .flex_col()
                     .gap(px(12.))
@@ -1965,63 +2298,120 @@ impl Workbench {
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .child(div().flex_1().min_w_0().child(if self.message.is_empty() {
-                                format!("{ready} 个待转换文件")
-                            } else {
-                                self.message.clone()
-                            }))
-                            .child(format!("{:.0}%", self.progress() * 100.)),
-                    )
-                    .child(
-                        div()
-                            .h(px(3.))
-                            .rounded_full()
-                            .overflow_hidden()
-                            .bg(rgb(0xeeeeee))
-                            .child(div().h_full().w(relative(self.progress())).bg(rgb(INK))),
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child("输出位置"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.fields["output"].clone())
+                                    .when(busy, |el| {
+                                        el.opacity(0.5)
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                    }),
+                            )
+                            .child(button("browse", "选择…", false, busy).on_click_if(
+                                !busy,
+                                cx.listener(|this, _, _, cx| this.pick(true, true, cx)),
+                            ))
+                            .child(
+                                button("open", "打开 ↗", false, false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
-                            .justify_between()
                             .items_center()
-                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
-                                if self.running {
-                                    "正在后台处理"
-                                } else {
-                                    "你的文件，无需上传。"
-                                },
-                            ))
+                            .gap(px(16.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .gap(px(8.))
-                                    .child(button("stop", "停止", false, !self.running).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            if this.running {
-                                                this.cancel.store(true, Ordering::Relaxed);
-                                                this.message = "正在停止…".into();
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
+                                    .flex_col()
+                                    .gap(px(7.))
                                     .child(
-                                        button(
-                                            "start",
-                                            if self.running {
-                                                "处理中…"
-                                            } else {
-                                                "开始转换  →"
-                                            },
-                                            true,
-                                            self.running || self.importing || ready == 0,
-                                        )
-                                        .w(px(150.))
-                                        .on_click(cx.listener(|this, _, _, cx| this.begin(cx))),
-                                    ),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .text_size(px(12.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(rgb(if self.message_error {
+                                                        ERR
+                                                    } else {
+                                                        MUTED
+                                                    }))
+                                                    .child(status),
+                                            )
+                                            .child(
+                                                div().flex_shrink_0().text_color(rgb(MUTED)).child(
+                                                    format!("{:.0}%", self.progress() * 100.),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(rgb(LINE))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(self.progress()))
+                                                    .bg(rgb(ACCENT)),
+                                            ),
+                                    )
+                                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                                        if self.running {
+                                            "正在本机处理，可随时停止"
+                                        } else {
+                                            "保留源文件，自动避免覆盖，文件不会上传"
+                                        },
+                                    )),
+                            )
+                            .child(button("stop", "停止", false, !self.running).on_click_if(
+                                self.running,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.running {
+                                        this.cancel.store(true, Ordering::Relaxed);
+                                        this.info("正在停止…");
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(
+                                button(
+                                    "start",
+                                    if self.running {
+                                        "处理中…"
+                                    } else {
+                                        "开始转换  →"
+                                    },
+                                    true,
+                                    !can_start,
+                                )
+                                .w(px(140.))
+                                .on_click_if(
+                                    can_start,
+                                    cx.listener(|this, _, _, cx| this.begin(cx)),
+                                ),
                             ),
                     ),
             )
@@ -2085,7 +2475,7 @@ impl Render for Workbench {
         div()
             .size_full()
             .flex()
-            .bg(rgb(0xf5f5f5))
+            .bg(rgb(BG))
             .text_color(rgb(INK))
             .text_size(px(13.))
             .font_family(if cfg!(windows) {
@@ -2096,6 +2486,28 @@ impl Render for Workbench {
             .child(self.rail(cx))
             .child(self.queue(cx))
             .child(self.settings_panel(cx))
+    }
+}
+/// Attach a click handler only while the control is enabled, so a control that looks
+/// disabled can never fire its action.
+trait ClickIf {
+    fn on_click_if(
+        self,
+        enabled: bool,
+        listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self;
+}
+impl ClickIf for Stateful<Div> {
+    fn on_click_if(
+        self,
+        enabled: bool,
+        listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        if enabled {
+            self.on_click(listener)
+        } else {
+            self
+        }
     }
 }
 fn button(id: &'static str, label: &str, primary: bool, disabled: bool) -> Stateful<Div> {
@@ -2109,14 +2521,19 @@ fn button(id: &'static str, label: &str, primary: bool, disabled: bool) -> State
         .items_center()
         .justify_center()
         .text_size(px(12.))
-        .cursor_pointer()
-        .bg(rgb(if primary { INK } else { 0xffffff }))
-        .text_color(rgb(if primary { 0xffffff } else { INK }))
+        .bg(rgb(if primary { ACCENT } else { SURFACE }))
+        .text_color(rgb(if primary { ON_ACCENT } else { INK }))
         .border_1()
-        .border_color(rgb(if primary { INK } else { LINE }))
-        .when(disabled, |s| s.opacity(0.38).cursor_default())
+        .border_color(rgb(if primary { ACCENT } else { LINE }))
+        .when(disabled, |s| s.opacity(0.38))
         .when(!disabled, |s| {
-            s.hover(|s| s.bg(rgb(if primary { 0x383838 } else { 0xf3f3f3 })))
+            s.cursor_pointer().hover(|s| {
+                if primary {
+                    s.bg(rgb(ACCENT_HOVER)).border_color(rgb(ACCENT_HOVER))
+                } else {
+                    s.bg(rgb(HOVER))
+                }
+            })
         })
         .child(label.to_string())
 }
@@ -2131,23 +2548,32 @@ fn chip(id: String, label: impl Into<String>, active: bool, disabled: bool) -> S
         .justify_center()
         .rounded(px(5.))
         .text_size(px(11.))
-        .cursor_pointer()
-        .bg(rgb(if active { INK } else { 0xf7f7f7 }))
-        .text_color(rgb(if active { 0xffffff } else { 0x656565 }))
+        .bg(rgb(if active { ACCENT } else { 0xf7f7f7 }))
+        .text_color(rgb(if active { ON_ACCENT } else { TEXT_2 }))
         .border_1()
-        .border_color(rgb(if active { INK } else { 0xf0f0f0 }))
-        .when(disabled, |s| s.opacity(0.5).cursor_default())
-        .when(!disabled, |s| s.hover(|s| s.border_color(rgb(0xa0a0a0))))
+        .border_color(rgb(if active { ACCENT } else { 0xf0f0f0 }))
+        .when(disabled, |s| s.opacity(0.5))
+        .when(!disabled, |s| {
+            s.cursor_pointer().hover(|s| s.border_color(rgb(0xa0a0a0)))
+        })
         .child(label.into())
 }
 fn text_button(id: &'static str, label: &str, disabled: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .cursor_pointer()
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
         .text_size(px(11.))
         .text_color(rgb(MUTED))
-        .when(disabled, |s| s.opacity(0.35).cursor_default())
-        .hover(|s| s.text_color(rgb(INK)))
+        .when(disabled, |s| s.opacity(0.35))
+        .when(!disabled, |s| {
+            s.cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(INK)))
+        })
         .child(label.to_string())
 }
 fn section(title: &str, content: Div) -> Div {
@@ -2162,6 +2588,80 @@ fn section(title: &str, content: Div) -> Div {
                 .child(title.to_string()),
         )
         .child(content)
+}
+/// What a queued file actually contains, from ffprobe plus the extension for images.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Video,
+    Audio,
+    Image,
+    AnimatedImage,
+    Unknown,
+}
+fn source(path: &Path, info: &MediaInfo) -> Source {
+    if kind(path) == 3 {
+        // A still image probes as one frame with no (or a 0.04 s) duration.
+        if info.duration > 0.1 {
+            Source::AnimatedImage
+        } else {
+            Source::Image
+        }
+    } else if info.video {
+        Source::Video
+    } else if info.audio {
+        Source::Audio
+    } else {
+        Source::Unknown
+    }
+}
+fn is_video_format(f: &str) -> bool {
+    crate::settings::VIDEO_FORMATS.contains(&f)
+}
+fn is_audio_format(f: &str) -> bool {
+    crate::settings::AUDIO_FORMATS.contains(&f)
+}
+/// Why one file cannot be converted to `format`, or `None` when it can.
+fn convert_blocker(src: Source, info: &MediaInfo, format: &str) -> Option<&'static str> {
+    let video = is_video_format(format);
+    let audio = is_audio_format(format);
+    match src {
+        Source::Video if audio && !info.audio => Some("视频没有音轨，不能转成音频"),
+        Source::Video if !video && !audio && format != "gif" => {
+            Some("视频不能转成静态图片，动图请选 GIF")
+        }
+        Source::Audio if !audio => Some("音频没有画面，只能转成音频格式"),
+        Source::Image if video || audio => Some("静态图片只能转成图像格式"),
+        Source::AnimatedImage if audio => Some("动图没有声音，不能转成音频"),
+        _ => None,
+    }
+}
+/// Why a whole operation cannot produce `format`, ignoring individual files.
+fn operation_blocker(operation: u8, format: &str) -> Option<&'static str> {
+    let video = is_video_format(format);
+    let audio = is_audio_format(format);
+    match operation {
+        1 if !video && !audio => Some("拼接只能输出视频或音频格式"),
+        2 if !video => Some("音视频混流只能输出视频格式"),
+        3 if !audio => Some("音频混音只能输出音频格式"),
+        4 | 5 if !video && !audio => Some("分割只能输出视频或音频格式"),
+        _ => None,
+    }
+}
+/// For combined operations every input is used together, so one bad input blocks the format.
+fn group_input_blocker(
+    operation: u8,
+    info: &MediaInfo,
+    index: usize,
+    format: &str,
+) -> Option<&'static str> {
+    match operation {
+        1 if is_video_format(format) && !info.video => Some("视频拼接的每个文件都要有画面"),
+        1 if is_audio_format(format) && !info.audio => Some("音频拼接的每个文件都要有音轨"),
+        2 if index == 0 && !info.video => Some("混流的第一个文件要提供画面"),
+        2 if index > 0 && !info.audio => Some("混流的后续文件要提供音轨"),
+        3 if !info.audio => Some("混音的每个文件都要有音轨"),
+        _ => None,
+    }
 }
 fn extension(p: &Path) -> String {
     p.extension()
@@ -2193,7 +2693,12 @@ fn bytes(n: u64) -> String {
     }
 }
 fn time(s: f64) -> String {
-    format!("{:02}:{:02}", s as u64 / 60, s as u64 % 60)
+    let s = s.max(0.) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
 }
 fn settings_path() -> PathBuf {
     if let Some(root) = std::env::var_os("FW_CONFIG_DIR") {
@@ -2303,6 +2808,72 @@ mod tests {
         assert_eq!(p.parent().unwrap().file_name().unwrap(), "presets");
     }
 
+    #[::core::prelude::v1::test]
+    fn output_formats_follow_the_input_type() {
+        let video = MediaInfo {
+            video: true,
+            audio: true,
+            duration: 3.,
+            ..Default::default()
+        };
+        let silent = MediaInfo {
+            video: true,
+            duration: 3.,
+            ..Default::default()
+        };
+        let audio = MediaInfo {
+            audio: true,
+            duration: 4.,
+            ..Default::default()
+        };
+        let still = MediaInfo {
+            video: true,
+            ..Default::default()
+        };
+        let anim = MediaInfo {
+            video: true,
+            duration: 1.,
+            ..Default::default()
+        };
+        let v = source(Path::new("a.mp4"), &video);
+        assert_eq!(v, Source::Video);
+        assert!(convert_blocker(v, &video, "mkv").is_none());
+        assert!(convert_blocker(v, &video, "mp3").is_none());
+        assert!(convert_blocker(v, &video, "gif").is_none());
+        for f in ["png", "jpg", "webp", "bmp", "tiff", "avif"] {
+            assert!(convert_blocker(v, &video, f).is_some(), "{f}");
+        }
+        let sv = source(Path::new("b.mov"), &silent);
+        assert!(convert_blocker(sv, &silent, "mp3").is_some());
+        let a = source(Path::new("c.wav"), &audio);
+        assert_eq!(a, Source::Audio);
+        assert!(convert_blocker(a, &audio, "flac").is_none());
+        assert!(convert_blocker(a, &audio, "mp4").is_some());
+        assert!(convert_blocker(a, &audio, "png").is_some());
+        let i = source(Path::new("d.png"), &still);
+        assert_eq!(i, Source::Image);
+        assert!(convert_blocker(i, &still, "jpg").is_none());
+        assert!(convert_blocker(i, &still, "mp4").is_some());
+        assert!(convert_blocker(i, &still, "mp3").is_some());
+        let g = source(Path::new("e.gif"), &anim);
+        assert_eq!(g, Source::AnimatedImage);
+        assert!(convert_blocker(g, &anim, "mp4").is_none());
+        assert!(convert_blocker(g, &anim, "png").is_none());
+        assert!(convert_blocker(g, &anim, "mp3").is_some());
+        assert!(operation_blocker(2, "mp3").is_some());
+        assert!(operation_blocker(3, "mp4").is_some());
+        assert!(operation_blocker(1, "png").is_some());
+        assert!(operation_blocker(4, "gif").is_some());
+        assert!(operation_blocker(0, "png").is_none());
+        assert!(group_input_blocker(2, &audio, 0, "mp4").is_some());
+        assert!(group_input_blocker(2, &audio, 1, "mp4").is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn durations_show_hours_when_needed() {
+        assert_eq!(time(65.), "01:05");
+        assert_eq!(time(3725.), "1:02:05");
+        assert_eq!(time(-1.), "00:00");
+    }
     #[::core::prelude::v1::test]
     fn crf_is_required_only_for_quality_mode() {
         assert_eq!(parse_crf("", 23, false).unwrap(), 23);
