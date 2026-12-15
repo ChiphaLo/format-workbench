@@ -34,7 +34,6 @@ actions!(
         Paste,
         Cut,
         Copy,
-        Quit,
     ]
 );
 

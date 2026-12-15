@@ -492,29 +492,13 @@ fn split(
     }
     let start = s.start;
     let end = s.end.unwrap_or(info.duration).min(info.duration);
-    let length = end - start;
-    if length <= 0. {
-        bail!("分割区间无效");
-    }
-    let count = match operation {
-        Operation::SplitCount(count) if (2..=1000).contains(&count) => count,
-        Operation::SplitTime(seconds) if seconds.is_finite() && seconds >= 0.1 => {
-            ((length / seconds).ceil() as u32).max(1)
-        }
-        _ => bail!("分割时长至少 0.1 秒，分割份数范围 2–1000"),
-    };
-    if count > 1000 {
-        bail!("单次最多分割 1000 份");
-    }
-    let step = match operation {
-        Operation::SplitTime(seconds) => seconds,
-        _ => length / count as f64,
-    };
+    let ranges = split_ranges(start, end, operation)?;
+    let count = ranges.len();
     let mut paths = Vec::new();
-    for i in 0..count {
+    for (i, (part_start, part_end)) in ranges.into_iter().enumerate() {
         let mut part = s.clone();
-        part.start = start + i as f64 * step;
-        part.end = Some((part.start + step).min(end));
+        part.start = part_start;
+        part.end = Some(part_end);
         let _ = tx.send(Event::Phase(format!("分割：第 {} / {count} 段", i + 1)));
         let result = convert(
             tools,
@@ -544,6 +528,48 @@ fn split(
         }
     }
     Ok(Some(paths))
+}
+/// A tail shorter than this is floating-point leftover (e.g. 3 × 0.8 s of a 2.4 s clip), not a
+/// real segment; it is merged into the previous part instead of becoming an almost empty file.
+const SPLIT_TAIL_MIN: f64 = 0.05;
+/// Start/end of every part for a split of `start..end`, covering the whole range with no gaps.
+fn split_ranges(start: f64, end: f64, operation: Operation) -> Result<Vec<(f64, f64)>> {
+    let length = end - start;
+    if length.is_nan() || length <= 0. {
+        bail!("分割区间无效");
+    }
+    let (count, step) = match operation {
+        Operation::SplitCount(count) if (2..=1000).contains(&count) => {
+            (count as usize, length / count as f64)
+        }
+        Operation::SplitTime(seconds) if seconds.is_finite() && seconds >= 0.1 => {
+            let whole = (length / seconds).floor();
+            let tail = length - whole * seconds;
+            let count = if whole < 1. {
+                1.
+            } else if tail >= SPLIT_TAIL_MIN {
+                whole + 1.
+            } else {
+                whole
+            };
+            if count > 1000. {
+                bail!("单次最多分割 1000 份");
+            }
+            (count as usize, seconds)
+        }
+        _ => bail!("分割时长至少 0.1 秒，分割份数范围 2–1000"),
+    };
+    Ok((0..count)
+        .map(|i| {
+            let a = start + i as f64 * step;
+            let b = if i + 1 == count {
+                end
+            } else {
+                (a + step).min(end)
+            };
+            (a, b)
+        })
+        .collect())
 }
 fn group(
     tools: &Tools,
@@ -628,6 +654,42 @@ fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn close(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9)
+    }
+    #[test]
+    fn split_by_time_has_no_sliver_tail() {
+        let r = |s, e, t| split_ranges(s, e, Operation::SplitTime(t)).unwrap();
+        // 2.4 / 0.8 is 2.999… in floating point; still exactly three parts.
+        assert!(close(
+            &r(0., 2.4, 0.8),
+            &[(0., 0.8), (0.8, 1.6), (1.6, 2.4)]
+        ));
+        // A 10 ms leftover joins the last part instead of becoming its own file.
+        assert!(close(
+            &r(0., 2.41, 0.8),
+            &[(0., 0.8), (0.8, 1.6), (1.6, 2.41)]
+        ));
+        // A real remainder stays a part of its own.
+        assert!(close(
+            &r(0., 2.6, 0.8),
+            &[(0., 0.8), (0.8, 1.6), (1.6, 2.4), (2.4, 2.6)]
+        ));
+        // Shorter than one step: one part covering the range.
+        assert!(close(&r(1., 1.5, 0.8), &[(1., 1.5)]));
+        assert!(split_ranges(0., 1000., Operation::SplitTime(0.1)).is_err());
+        assert!(split_ranges(0., 1., Operation::SplitTime(0.05)).is_err());
+        assert!(split_ranges(2., 2., Operation::SplitTime(1.)).is_err());
+    }
+    #[test]
+    fn split_by_count_covers_the_range() {
+        let parts = split_ranges(1., 4., Operation::SplitCount(3)).unwrap();
+        assert!(close(&parts, &[(1., 2.), (2., 3.), (3., 4.)]));
+        assert!(split_ranges(0., 4., Operation::SplitCount(1)).is_err());
+    }
     #[test]
     fn publish_moves_verified_output_without_overwriting() {
         let root = std::env::temp_dir().join(format!(

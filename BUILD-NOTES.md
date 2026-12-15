@@ -34,3 +34,11 @@
 - 构建源码含 src/、Cargo.toml、Cargo.lock、build.ps1 与许可证；不含本地 SDK/sysroot、测试媒体或用户配置。
 
 独立部分重建，不是原版源码/完整等价版本。缺口见 FEATURE-COVERAGE.md。原装 FormatFactory 未修改。
+
+## 0.1.0 之后的改动（2026-12-15）
+
+GUI 交互改版（PR #1）和审阅遗留项修复之后，以下内容已验证：
+
+- Linux（Rust 1.100.1）：`cargo test --locked` 43 项通过；`--self-test` 使用系统 FFmpeg 通过，最后 `SELF TEST OK`。
+- Windows：在 Linux 上 `cargo check --locked --target x86_64-pc-windows-msvc` 和 `x86_64-pc-windows-gnu` 均通过，无编译警告；MinGW 能链接出 exe。
+- **尚未在 Windows 上实际运行**：MSVC 发布构建、Windows 上的单测和 `--self-test`、GUI 操作都需要在 Windows 机器上重新跑。

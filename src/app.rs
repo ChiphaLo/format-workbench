@@ -110,7 +110,11 @@ pub struct Workbench {
     message_error: bool,
     receiver: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
-    poll: Task<()>,
+    /// Drains worker events while a conversion runs; idle windows have no timer at all.
+    poll: Option<Task<()>>,
+    /// A settings-file problem found at startup, kept until the first import has reported so
+    /// that "已添加 N 个文件" cannot hide it.
+    settings_warning: Option<String>,
     batch_ids: Vec<usize>,
 }
 impl Drop for Workbench {
@@ -120,7 +124,7 @@ impl Drop for Workbench {
 }
 impl Workbench {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let settings = load_settings().unwrap_or_default();
+        let (settings, settings_warning) = load_settings();
         let search = cx.new(|cx| TextInput::new("", "搜索文件…", cx));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&search, |_, _, cx| cx.notify()));
@@ -130,16 +134,6 @@ impl Workbench {
             subscriptions.push(cx.observe(&entity, |_, _, cx| cx.notify()));
             fields.insert(key, entity);
         }
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                if this.update(cx, |this, cx| this.receive(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         let tools = Tools::discover();
         let mut this = Self {
             jobs: Vec::new(),
@@ -161,7 +155,8 @@ impl Workbench {
             message_error: false,
             receiver: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            poll,
+            poll: None,
+            settings_warning: None,
             batch_ids: Vec::new(),
         };
         let paths = std::env::args_os()
@@ -185,7 +180,12 @@ impl Workbench {
             })
             .detach();
         }
-        if !paths.is_empty() {
+        if paths.is_empty() {
+            if let Some(warning) = settings_warning {
+                this.fail(warning);
+            }
+        } else {
+            this.settings_warning = settings_warning;
             this.import(paths, cx);
         }
         this
@@ -255,6 +255,9 @@ impl Workbench {
                 } else {
                     this.info(format!("已添加 {count} 个文件"));
                     this.ensure_usable_format(cx);
+                }
+                if let Some(warning) = this.settings_warning.take() {
+                    this.fail(warning);
                 }
                 cx.notify();
             });
@@ -536,14 +539,44 @@ impl Workbench {
         self.running = true;
         self.info("正在转换…");
         std::thread::spawn(move || crate::workflow::run(tools, jobs, operation, cancel, tx));
+        self.poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                // Stop once the batch has finished (receiver cleared) or the window is gone.
+                match this.update(cx, |this, cx| {
+                    this.receive(cx);
+                    this.receiver.is_some()
+                }) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        }));
         cx.notify();
     }
     fn receive(&mut self, cx: &mut Context<Self>) {
-        let events = self
-            .receiver
-            .as_ref()
-            .map(|r| r.try_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let Some(receiver) = self.receiver.as_ref() else {
+            return;
+        };
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        // The worker always ends with Finished; a closed channel without it means it died.
+        let lost = disconnected && !events.iter().any(|e| matches!(e, Event::Finished));
+        if lost {
+            events.push(Event::Finished);
+        }
         if events.is_empty() {
             return;
         }
@@ -552,7 +585,17 @@ impl Workbench {
                 Event::Finished => {
                     self.running = false;
                     self.receiver = None;
-                    if self.cancel.load(Ordering::Relaxed) {
+                    if lost {
+                        for j in &mut self.jobs {
+                            if self.batch_ids.contains(&j.id)
+                                && matches!(j.state, State::Waiting | State::Running)
+                            {
+                                j.state = State::Failed;
+                                j.error = "转换线程意外退出".into();
+                            }
+                        }
+                        self.fail("转换线程意外退出，未完成的任务已标记为失败。");
+                    } else if self.cancel.load(Ordering::Relaxed) {
                         self.info("转换已停止；未开始的任务已保留。");
                     } else {
                         let done = self
@@ -2128,7 +2171,10 @@ impl Workbench {
                                 |this, _, _, cx| {
                                     if let Ok(command) = this.parameter_preview(cx) {
                                         cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                        this.info("已复制 FFmpeg 参数");
+                                        this.info(format!(
+                                            "已复制 FFmpeg 参数（{} 引号格式）",
+                                            crate::encoder::PREVIEW_SHELL
+                                        ));
                                         cx.notify();
                                     }
                                 },
@@ -2718,14 +2764,72 @@ fn settings_path() -> PathBuf {
     })
     .join("format-workbench/settings.json")
 }
-fn load_settings() -> Option<Settings> {
-    let s: Settings = serde_json::from_slice(&std::fs::read(settings_path()).ok()?).ok()?;
-    s.validate().ok()?;
-    Some(s)
+/// Reads the settings file. A missing file gives defaults silently; an unreadable or invalid
+/// file is copied aside first, so the defaults that replace it can never overwrite the only copy.
+/// The returned message, if any, tells the user what happened.
+fn load_settings() -> (Settings, Option<String>) {
+    load_settings_from(&settings_path())
+}
+fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
+    let error = match std::fs::read(path) {
+        Ok(bytes) => match parse_settings(&bytes) {
+            Ok(s) => return (s, None),
+            Err(e) => e,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+        Err(e) => e.to_string(),
+    };
+    let message = match backup_settings(path) {
+        Ok(backup) => format!(
+            "设置文件已备份为 {}，本次使用默认设置。原因：{error}",
+            backup.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(e) => format!(
+            "设置文件无法使用且备份失败，保存前请先手动备份 {}。原因：{error}；{e}",
+            path.display()
+        ),
+    };
+    (Settings::default(), Some(message))
+}
+fn parse_settings(bytes: &[u8]) -> Result<Settings, String> {
+    let s: Settings = serde_json::from_slice(bytes).map_err(|e| format!("格式错误：{e}"))?;
+    s.validate().map_err(|e| format!("校验失败：{e}"))?;
+    Ok(s)
+}
+/// Copies `settings.json` to the first free `settings.json.bak`, `settings.json.bak.1`, ...
+/// A backup that already holds the same bytes is reused, so the same broken file is kept once.
+fn backup_settings(path: &Path) -> anyhow::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let current = std::fs::read(path)?;
+    for i in 0..100 {
+        let backup = path.with_file_name(if i == 0 {
+            format!("{name}.bak")
+        } else {
+            format!("{name}.bak.{i}")
+        });
+        if backup.exists() {
+            if std::fs::read(&backup).is_ok_and(|b| b == current) {
+                return Ok(backup);
+            }
+            continue;
+        }
+        std::fs::write(&backup, &current)?;
+        return Ok(backup);
+    }
+    anyhow::bail!("备份文件已满 100 个")
 }
 fn save_settings(s: &Settings) -> anyhow::Result<()> {
-    let path = settings_path();
+    save_settings_to(&settings_path(), s)
+}
+fn save_settings_to(path: &Path, s: &Settings) -> anyhow::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
+    // Never replace a file we could not read back: keep a copy of it first.
+    if let Ok(bytes) = std::fs::read(path)
+        && parse_settings(&bytes).is_err()
+    {
+        backup_settings(path)
+            .map_err(|e| anyhow::anyhow!("原设置文件无法读取，且备份失败：{e}"))?;
+    }
     std::fs::write(path, serde_json::to_vec_pretty(s)?)?;
     Ok(())
 }
@@ -2787,6 +2891,54 @@ fn parse_crf(value: &str, previous: u8, required: bool) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fw-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[::core::prelude::v1::test]
+    fn missing_settings_use_defaults_without_a_warning() {
+        let dir = scratch("settings-missing");
+        let (s, warning) = load_settings_from(&dir.join("settings.json"));
+        assert!(warning.is_none());
+        assert_eq!(s.format, Settings::default().format);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn broken_settings_are_backed_up_before_they_can_be_overwritten() {
+        let dir = scratch("settings-broken");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let (_, warning) = load_settings_from(&path);
+        assert!(warning.unwrap().contains("settings.json.bak"));
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.bak")).unwrap(),
+            b"{ not json"
+        );
+        // Seeing the same broken file again (next launch, or the first save) adds no copies.
+        load_settings_from(&path);
+        assert!(!dir.join("settings.json.bak.1").exists());
+        // A second bad file gets its own backup instead of replacing the first one.
+        std::fs::write(&path, b"{\"format\": 5}").unwrap();
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.bak")).unwrap(),
+            b"{ not json"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.bak.1")).unwrap(),
+            b"{\"format\": 5}"
+        );
+        let (_, warning) = load_settings_from(&path);
+        assert!(warning.is_none(), "saved settings must load cleanly");
+        // A good file is overwritten without leaving more backups behind.
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert!(!dir.join("settings.json.bak.2").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[::core::prelude::v1::test]
     fn preset_names_cannot_escape_config_directory() {
         for name in [

@@ -196,21 +196,23 @@ pub fn hidden(exe: &Path) -> Command {
     command
 }
 
+/// Expands the paths the user chose into supported media files. A path the user picked or dropped
+/// is followed even if it is a symlink/junction; inside folders, linked directories are skipped so
+/// a walk can never loop, while linked files are still taken.
 pub fn collect_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut pending = paths;
-    while let Some(p) = pending.pop() {
-        // Do not follow directory symlinks/junctions or recurse forever.
-        if fs::symlink_metadata(&p)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-        {
+    let mut pending = paths.into_iter().map(|p| (p, true)).collect::<Vec<_>>();
+    while let Some((p, explicit)) = pending.pop() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() && !explicit && p.is_dir() {
             continue;
         }
         if p.is_dir() {
             if let Ok(entries) = fs::read_dir(p) {
-                pending.extend(entries.flatten().map(|e| e.path()));
+                pending.extend(entries.flatten().map(|e| (e.path(), false)));
             }
         } else if p.is_file()
             && p.extension()
@@ -270,6 +272,39 @@ fn parse_ratio(s: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn chosen_symlinks_are_followed_but_folder_links_are_not_walked() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("fw-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let media = root.join("media");
+        let picked = root.join("picked");
+        fs::create_dir_all(&media).unwrap();
+        fs::create_dir_all(&picked).unwrap();
+        fs::write(media.join("a.mp4"), b"x").unwrap();
+        fs::write(media.join("b.mp3"), b"x").unwrap();
+        fs::write(media.join("notes.txt"), b"x").unwrap();
+        symlink(media.join("a.mp4"), root.join("link.mp4")).unwrap();
+        symlink(&media, root.join("media-link")).unwrap();
+        // Inside a folder: a linked file is taken, a linked folder (here a loop) is not walked.
+        symlink(media.join("b.mp3"), picked.join("b-link.mp3")).unwrap();
+        symlink(&root, picked.join("loop")).unwrap();
+        let canon = |p: PathBuf| fs::canonicalize(p).unwrap();
+        assert_eq!(
+            collect_files(vec![root.join("link.mp4")]),
+            vec![canon(media.join("a.mp4"))]
+        );
+        assert_eq!(
+            collect_files(vec![root.join("media-link")]),
+            vec![canon(media.join("a.mp4")), canon(media.join("b.mp3"))]
+        );
+        assert_eq!(
+            collect_files(vec![picked.clone()]),
+            vec![canon(media.join("b.mp3"))]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn invalid_trim_is_rejected() {
         let mut s = Settings::default();
