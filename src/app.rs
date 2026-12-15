@@ -112,6 +112,9 @@ pub struct Workbench {
     cancel: Arc<AtomicBool>,
     /// Drains worker events while a conversion runs; idle windows have no timer at all.
     poll: Option<Task<()>>,
+    /// A settings-file problem found at startup, kept until the first import has reported so
+    /// that "已添加 N 个文件" cannot hide it.
+    settings_warning: Option<String>,
     batch_ids: Vec<usize>,
 }
 impl Drop for Workbench {
@@ -153,6 +156,7 @@ impl Workbench {
             receiver: None,
             cancel: Arc::new(AtomicBool::new(false)),
             poll: None,
+            settings_warning: None,
             batch_ids: Vec::new(),
         };
         let paths = std::env::args_os()
@@ -176,10 +180,12 @@ impl Workbench {
             })
             .detach();
         }
-        if let Some(warning) = settings_warning {
-            this.fail(warning);
-        }
-        if !paths.is_empty() {
+        if paths.is_empty() {
+            if let Some(warning) = settings_warning {
+                this.fail(warning);
+            }
+        } else {
+            this.settings_warning = settings_warning;
             this.import(paths, cx);
         }
         this
@@ -249,6 +255,9 @@ impl Workbench {
                 } else {
                     this.info(format!("已添加 {count} 个文件"));
                     this.ensure_usable_format(cx);
+                }
+                if let Some(warning) = this.settings_warning.take() {
+                    this.fail(warning);
                 }
                 cx.notify();
             });
@@ -2772,11 +2781,11 @@ fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
     };
     let message = match backup_settings(path) {
         Ok(backup) => format!(
-            "设置文件无法使用（{error}），已备份为 {}，本次使用默认设置。",
+            "设置文件已备份为 {}，本次使用默认设置。原因：{error}",
             backup.file_name().unwrap_or_default().to_string_lossy()
         ),
         Err(e) => format!(
-            "设置文件无法使用（{error}），备份也失败了（{e}）。本次使用默认设置，保存前请先手动备份 {}。",
+            "设置文件无法使用且备份失败，保存前请先手动备份 {}。原因：{error}；{e}",
             path.display()
         ),
     };
@@ -2788,8 +2797,10 @@ fn parse_settings(bytes: &[u8]) -> Result<Settings, String> {
     Ok(s)
 }
 /// Copies `settings.json` to the first free `settings.json.bak`, `settings.json.bak.1`, ...
+/// A backup that already holds the same bytes is reused, so the same broken file is kept once.
 fn backup_settings(path: &Path) -> anyhow::Result<PathBuf> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let current = std::fs::read(path)?;
     for i in 0..100 {
         let backup = path.with_file_name(if i == 0 {
             format!("{name}.bak")
@@ -2797,9 +2808,12 @@ fn backup_settings(path: &Path) -> anyhow::Result<PathBuf> {
             format!("{name}.bak.{i}")
         });
         if backup.exists() {
+            if std::fs::read(&backup).is_ok_and(|b| b == current) {
+                return Ok(backup);
+            }
             continue;
         }
-        std::fs::copy(path, &backup)?;
+        std::fs::write(&backup, &current)?;
         return Ok(backup);
     }
     anyhow::bail!("备份文件已满 100 个")
@@ -2904,6 +2918,9 @@ mod tests {
             std::fs::read(dir.join("settings.json.bak")).unwrap(),
             b"{ not json"
         );
+        // Seeing the same broken file again (next launch, or the first save) adds no copies.
+        load_settings_from(&path);
+        assert!(!dir.join("settings.json.bak.1").exists());
         // A second bad file gets its own backup instead of replacing the first one.
         std::fs::write(&path, b"{\"format\": 5}").unwrap();
         save_settings_to(&path, &Settings::default()).unwrap();
