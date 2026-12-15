@@ -562,7 +562,7 @@ impl Settings {
                 }
                 if self
                     .subtitle_font
-                    .contains([',', '\'', ';', ':', '[', ']', '\\'])
+                    .contains([',', '\'', ';', ':', '=', '[', ']', '\\'])
                 {
                     bail!("字体名称含不支持的标点");
                 }
@@ -634,20 +634,39 @@ pub fn audio_compatible(f: &str, c: &str) -> bool {
         _ => false,
     }
 }
+/// Seconds (`90`, `12.5`) or `分:秒` / `时:分:秒`. Only the last part may have a fraction, and
+/// every part after the first must be below 60, so `1:75` and `1.5:30` are rejected.
 pub fn parse_time(s: &str) -> Result<f64> {
+    const SHAPE: &str = "时间应为秒数或 时:分:秒";
     let parts = s.trim().split(':').collect::<Vec<_>>();
     if parts.len() > 3 || parts.iter().any(|v| v.is_empty()) {
-        bail!("时间应为秒数或 时:分:秒");
+        bail!(SHAPE);
     }
+    let last = parts.len() - 1;
     let mut out = 0.;
-    for part in parts {
-        let v = part
-            .parse::<f64>()
-            .map_err(|_| anyhow::anyhow!("时间应为秒数或 时:分:秒"))?;
-        if !v.is_finite() || v < 0. {
+    for (i, part) in parts.iter().enumerate() {
+        if part.starts_with('-') {
             bail!("时间必须为非负数");
         }
+        let digits_only = part.chars().all(|c| c.is_ascii_digit());
+        let decimal = part.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && part.matches('.').count() <= 1
+            && part.chars().any(|c| c.is_ascii_digit());
+        if !(digits_only || (i == last && decimal)) {
+            bail!(if i == last {
+                SHAPE
+            } else {
+                "只有最后一段（秒）可以带小数"
+            });
+        }
+        let v = part.parse::<f64>().map_err(|_| anyhow::anyhow!(SHAPE))?;
+        if i > 0 && v >= 60. {
+            bail!("分和秒必须小于 60");
+        }
         out = out * 60. + v;
+    }
+    if !out.is_finite() {
+        bail!(SHAPE);
     }
     Ok(out)
 }
@@ -755,9 +774,31 @@ mod tests {
         assert!(parse_fps("1/0").is_err());
     }
     #[test]
+    fn subtitle_font_rejects_style_separators() {
+        let burn = |font: &str| Settings {
+            subtitle_mode: "burn".into(),
+            subtitle_font: font.into(),
+            ..Default::default()
+        };
+        assert!(burn("Microsoft YaHei").validate().is_ok());
+        assert!(burn("思源黑体 CN").validate().is_ok());
+        for bad in ["A=B", "Arial,Bold", "a:b", "x;y", "[x]", "it's"] {
+            assert!(burn(bad).validate().is_err(), "{bad}");
+        }
+    }
+    #[test]
     fn parse_colon_times() {
         assert_eq!(parse_time("1:02:03.25").unwrap(), 3723.25);
-        assert!(parse_time("-1").is_err());
+        assert_eq!(parse_time("90").unwrap(), 90.);
+        assert_eq!(parse_time(" 12.5 ").unwrap(), 12.5);
+        assert_eq!(parse_time("90:00").unwrap(), 5400.);
+        assert_eq!(parse_time("0:59.999").unwrap(), 59.999);
+        for bad in [
+            "-1", "1:75", "1:60", "1:02:60", "1.5:30", "1:2.5:00", "", "1::2", "1:2:3:4", "inf",
+            "nan", "1e3", ".", "1..2", "+5", "0:-5",
+        ] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
     }
     #[test]
     fn serde_old_v03_settings() {

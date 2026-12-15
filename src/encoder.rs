@@ -777,16 +777,82 @@ fn finish(
     }
     Ok(source.args)
 }
+/// Which shell `preview` quotes for: PowerShell on Windows (the default terminal there),
+/// POSIX sh elsewhere. FFmpeg itself is always run without a shell.
+pub const PREVIEW_SHELL: &str = if cfg!(windows) { "PowerShell" } else { "sh" };
+/// The arguments as one line that can be pasted after `ffmpeg` in `PREVIEW_SHELL`.
 pub fn preview(args: &[OsString]) -> String {
+    let quote = if cfg!(windows) {
+        quote_powershell
+    } else {
+        quote_posix
+    };
     args.iter()
-        .map(|s| format!("\"{}\"", s.to_string_lossy().replace('"', "\\\"")))
+        .map(|a| quote(&a.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+/// Single quotes are literal in sh; an embedded `'` becomes `'\''`.
+fn quote_posix(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:=+,@%".contains(c));
+    if plain {
+        s.into()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+/// Single quotes are literal in PowerShell; an embedded `'` (or a typographic one, which
+/// PowerShell also treats as a quote) is doubled. Bare words are kept only when nothing in them
+/// can be read as an operator, array, variable or parameter splitting.
+fn quote_powershell(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-:/\\".contains(c) || c == '.')
+        && !(s.starts_with('-') && s.contains('.'));
+    if plain {
+        s.into()
+    } else {
+        let mut out = String::from("'");
+        for c in s.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_quotes_for_the_shell_it_will_be_pasted_into() {
+        assert_eq!(quote_posix("-c:v"), "-c:v");
+        assert_eq!(quote_posix("中文 & 文件.mp4"), "'中文 & 文件.mp4'");
+        assert_eq!(quote_posix("it's $HOME"), "'it'\\''s $HOME'");
+        assert_eq!(quote_posix(""), "''");
+        assert_eq!(quote_powershell("-c:v"), "-c:v");
+        assert_eq!(
+            quote_powershell("C:\\Videos\\clip.mp4"),
+            "C:\\Videos\\clip.mp4"
+        );
+        assert_eq!(
+            quote_powershell("scale=854:480,setsar=1"),
+            "'scale=854:480,setsar=1'"
+        );
+        assert_eq!(
+            quote_powershell("D:\\My Videos\\$x.mp4"),
+            "'D:\\My Videos\\$x.mp4'"
+        );
+        assert_eq!(quote_powershell("it's"), "'it''s'");
+        assert_eq!(quote_powershell("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+        assert_eq!(quote_powershell("-foo.bar"), "'-foo.bar'");
+        assert_eq!(quote_powershell("@list"), "'@list'");
+    }
     fn args(s: &Settings) -> String {
         preview(
             &build(

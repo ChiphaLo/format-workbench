@@ -38,7 +38,7 @@ cargo build --release --locked
 
 ## 验证与范围
 
-Windows 发布构建通过 32 项 Rust 单测及实际 `--self-test`：26 种输出格式、自定义 HEVC 参数、CBR、x264/x265/VP9 两遍编码、NVENC H.264/HEVC 三种码率模式、组合/分割、字幕水印复杂路径、取消清理及不覆盖。详细结果和限制见 `BUILD-NOTES.md`、`FEATURE-COVERAGE.md`。GUI 已启动及检查显示，不等同于所有控件操作验收。
+0.1.0 的 Windows 发布构建通过当时的 32 项 Rust 单测及实际 `--self-test`：26 种输出格式、自定义 HEVC 参数、CBR、x264/x265/VP9 两遍编码、NVENC H.264/HEVC 三种码率模式、组合/分割、字幕水印复杂路径、取消清理及不覆盖。详细结果和限制见 `BUILD-NOTES.md`、`FEATURE-COVERAGE.md`。GUI 已启动及检查显示，不等同于所有控件操作验收。之后的界面与审阅修复目前有 43 项单测，在 Linux 上通过单测和 `--self-test`，Windows 目标（MSVC、GNU）可以编译，但尚未在 Windows 上重新运行，详见 `BUILD-NOTES.md`。
 
 ## 许可
 
