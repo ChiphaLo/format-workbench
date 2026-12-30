@@ -123,6 +123,7 @@ pub struct Workbench {
     batch_start: Option<Instant>,
     /// Preset waiting for a second click on "删除预设".
     preset_to_delete: Option<String>,
+    close_warned: bool,
 }
 impl Drop for Workbench {
     fn drop(&mut self) {
@@ -167,6 +168,7 @@ impl Workbench {
             batch_ids: Vec::new(),
             batch_start: None,
             preset_to_delete: None,
+            close_warned: false,
         };
         let paths = std::env::args_os()
             .skip(1)
@@ -251,6 +253,16 @@ impl Workbench {
             });
         })
         .detach();
+    }
+    /// The first attempt to close the window during a conversion only warns.
+    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.running || self.close_warned {
+            return true;
+        }
+        self.close_warned = true;
+        self.fail("还在转换。再关一次窗口就会停止转换并退出");
+        cx.notify();
+        false
     }
     fn info(&mut self, text: impl Into<String>) {
         self.message = text.into();
@@ -615,6 +627,7 @@ impl Workbench {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         self.running = true;
+        self.close_warned = false;
         self.batch_start = Some(Instant::now());
         self.info("正在转换…");
         std::thread::spawn(move || {

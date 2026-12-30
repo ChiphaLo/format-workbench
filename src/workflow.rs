@@ -13,11 +13,11 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::Sender,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +30,32 @@ pub enum Operation {
     SplitCount(u32),
 }
 
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+fn stopped(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || SHUTDOWN.load(Ordering::Relaxed)
+}
+/// Stops every running conversion and waits until FFmpeg is gone and its temporary files are
+/// deleted. Without this, closing the program would leave both behind.
+pub fn shutdown(limit: Duration) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    while ACTIVE.load(Ordering::Acquire) > 0 && start.elapsed() < limit {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+struct Active;
+impl Active {
+    fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// Keeps Windows from going to sleep while files are being converted. The request belongs to the
 /// thread that made it and is withdrawn on drop.
 struct KeepAwake;
@@ -64,6 +90,7 @@ pub fn run(
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
 ) {
+    let _active = Active::new();
     let _awake = KeepAwake::new();
     if matches!(operation, Operation::Join | Operation::Mux | Operation::Mix) {
         let ids = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
@@ -88,7 +115,7 @@ pub fn run(
         let workers = parallel.clamp(1, jobs.len().max(1));
         let queue = Mutex::new(VecDeque::from(jobs));
         let work = |tx: Sender<Event>| {
-            while !cancel.load(Ordering::Relaxed) {
+            while !stopped(&cancel) {
                 let Some((id, path, s)) = queue.lock().unwrap().pop_front() else {
                     break;
                 };
@@ -254,7 +281,7 @@ fn process(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<Event>,
 ) -> Result<bool> {
-    if cancel.load(Ordering::Relaxed) {
+    if stopped(cancel) {
         return Ok(false);
     }
     let mut child = core::hidden(&tools.ffmpeg)
@@ -303,7 +330,7 @@ fn process(
     });
     let mut cancelled = false;
     let status = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if stopped(cancel) {
             cancelled = true;
             let _ = child.kill();
             break child.wait()?;
@@ -514,7 +541,7 @@ fn render(
     )? {
         return Ok(None);
     }
-    if cancel.load(Ordering::Relaxed) {
+    if stopped(cancel) {
         return Ok(None);
     }
     Ok(Some(temp))

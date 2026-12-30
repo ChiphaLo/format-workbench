@@ -605,6 +605,11 @@ fn video_codec(
         pair(a, "-fps_mode", "cfr");
     } else if s.speed != 1. {
         pair(a, "-fps_mode", "passthrough");
+    } else if pass.is_some() {
+        // Left to itself FFmpeg times frames differently for the first pass (null output) than for
+        // the real container; one extra frame is enough to make x264 fail in the second pass.
+        let variable = ["mp4", "mov", "mkv", "webm"].contains(&s.format.as_str());
+        pair(a, "-fps_mode", if variable { "vfr" } else { "cfr" });
     }
     if let Some(pass) = pass {
         let stats = passlog
@@ -1192,6 +1197,28 @@ mod tests {
             height,
             frame_rate: 30.,
             ..Default::default()
+        }
+    }
+    #[test]
+    fn both_passes_time_frames_the_same_way() {
+        for (format, mode) in [("mkv", "vfr"), ("mp4", "vfr"), ("avi", "cfr")] {
+            let mut s = Settings::default();
+            s.set_format(format);
+            s.video_rate_mode = "abr".into();
+            s.two_pass = true;
+            for pass in [1, 2] {
+                let args = build(
+                    Path::new("in"),
+                    Path::new("out"),
+                    &s,
+                    None,
+                    Some(pass),
+                    None,
+                )
+                .unwrap();
+                let i = args.iter().position(|a| a == "-fps_mode").unwrap();
+                assert_eq!(args[i + 1], mode, "{format} pass {pass}");
+            }
         }
     }
     #[test]

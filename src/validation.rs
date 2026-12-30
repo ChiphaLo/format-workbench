@@ -314,6 +314,19 @@ fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
         );
         println!("PASS target size {target} MB in {format}: {size:.3} MB");
     }
+    // Matroska rounds timestamps to milliseconds, which used to give the passes different frames.
+    let rounded = dir.join("rounded timestamps.mkv");
+    let args = "-f lavfi -i testsrc2=size=320x180:rate=30 -t 14 -c:v libx264 -pix_fmt yuv420p";
+    generate(tools, &args.split(' ').collect::<Vec<_>>(), &rounded)?;
+    for format in ["mp4", "avi"] {
+        let mut s = with("two-pass-mkv", format);
+        s.video_codec = "libx264".into();
+        s.video_rate_mode = "abr".into();
+        s.video_bitrate = 600;
+        s.two_pass = true;
+        one(&rounded, s).with_context(|| format!("two-pass MKV to {format}"))?;
+    }
+    println!("PASS two-pass from a Matroska source");
     let mut s = with("copy-mismatch", "mp4");
     s.video_codec = "copy".into();
     let e = one(&odd, s).unwrap_err().to_string();

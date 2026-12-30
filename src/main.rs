@@ -18,6 +18,11 @@ fn main() {
     }
     gpui_platform::application().run(|cx: &mut App| {
         text_input::bind_keys(cx);
+        cx.on_app_quit(|_| {
+            workflow::shutdown(std::time::Duration::from_secs(5));
+            async {}
+        })
+        .detach();
         let bounds = Bounds::centered(None, size(px(1220.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -29,7 +34,14 @@ fn main() {
                 window_min_size: Some(size(px(1020.), px(720.))),
                 ..Default::default()
             },
-            |_, cx| cx.new(app::Workbench::new),
+            |window, cx| {
+                let view = cx.new(app::Workbench::new);
+                let handle = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    handle.update(cx, |w, cx| w.may_close(cx)).unwrap_or(true)
+                });
+                view
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
