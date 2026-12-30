@@ -30,6 +30,27 @@ pub struct MediaInfo {
     pub audio_streams: usize,
     pub sample_rate: u32,
     pub channels: u8,
+    /// The picture can carry transparency (GIF, PNG, WebP…).
+    pub alpha: bool,
+    /// Codec name of every embedded subtitle stream, in stream order.
+    pub subtitles: Vec<String>,
+}
+fn has_alpha(pix_fmt: &str) -> bool {
+    [
+        "rgba", "bgra", "argb", "abgr", "yuva", "gbrap", "ya8", "ya16", "pal8",
+    ]
+    .iter()
+    .any(|p| pix_fmt.starts_with(p))
+}
+/// Quarter-turn rotation stored next to the stream (phones record portrait clips this way).
+/// FFmpeg applies it while decoding, so width and height must be read as the viewer sees them.
+fn turned_sideways(stream: &serde_json::Value) -> bool {
+    stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["rotation"].as_f64())
+        .any(|r| (r.abs() % 180. - 90.).abs() < 1.)
 }
 #[derive(Clone, Debug)]
 pub struct Tools {
@@ -83,6 +104,10 @@ impl Tools {
                     info.video = true;
                     info.width = s["width"].as_u64().unwrap_or(0);
                     info.height = s["height"].as_u64().unwrap_or(0);
+                    if turned_sideways(s) {
+                        std::mem::swap(&mut info.width, &mut info.height);
+                    }
+                    info.alpha = has_alpha(s["pix_fmt"].as_str().unwrap_or(""));
                     info.video_codec = s["codec_name"].as_str().unwrap_or("").into();
                     info.frame_rate = parse_ratio(
                         s["avg_frame_rate"]
@@ -103,6 +128,9 @@ impl Tools {
                         info.channels = s["channels"].as_u64().unwrap_or(0) as u8;
                     }
                 }
+                Some("subtitle") => info
+                    .subtitles
+                    .push(s["codec_name"].as_str().unwrap_or("").into()),
                 _ => {}
             }
         }

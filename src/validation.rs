@@ -84,6 +84,153 @@ fn output_settings(root: &Path, case: &str) -> Settings {
         ..Default::default()
     }
 }
+/// A single pixel as RGB, decoded by FFmpeg.
+fn pixel(tools: &Tools, p: &Path, x: u32, y: u32) -> Result<[u8; 3]> {
+    let out = core::hidden(&tools.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(p)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(format!("crop=1:1:{x}:{y}:exact=1,format=rgb24"))
+        .args(["-f", "rawvideo", "-"])
+        .output()?;
+    ensure!(out.stdout.len() >= 3, "no pixel from {}", p.display());
+    Ok([out.stdout[0], out.stdout[1], out.stdout[2]])
+}
+/// Files as people really have them: phone clips, odd sizes, surround sound, legacy subtitles.
+fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
+    let dir = root.join("sources");
+    std::fs::create_dir(&dir)?;
+    let source_arg = source.to_string_lossy().to_string();
+    let one = |path: &Path, s: Settings| -> Result<PathBuf> {
+        Ok(run_case(tools, &[path.to_path_buf()], s, Operation::Convert)?.remove(0))
+    };
+    let with = |case: &str, format: &str| {
+        let mut s = output_settings(root, case);
+        s.set_format(format);
+        s
+    };
+
+    let odd = dir.join("odd 321x181.mkv");
+    let odd_args = "-f lavfi -i testsrc=size=321x181:rate=10 -t 0.5 -pix_fmt yuv444p -c:v ffv1";
+    generate(tools, &odd_args.split(' ').collect::<Vec<_>>(), &odd)?;
+    for codec in ["libx264", "libx265"] {
+        let mut s = with("odd-size", "mp4");
+        s.video_codec = codec.into();
+        let info = tools.probe(&one(&odd, s)?)?;
+        ensure!((info.width, info.height) == (320, 180), "odd size {info:?}");
+    }
+    println!("PASS odd 321x181 source to H.264 and HEVC");
+
+    let phone = dir.join("phone portrait.mp4");
+    let args = ["-display_rotation", "90", "-i", &source_arg, "-c", "copy"];
+    generate(tools, &args, &phone)?;
+    let info = tools.probe(&phone)?;
+    ensure!(
+        (info.width, info.height) == (180, 320),
+        "rotated size {info:?}"
+    );
+    let s = output_settings(root, "join-portrait");
+    let p = run_case(tools, &[phone.clone(), phone], s, Operation::Join)?.remove(0);
+    let info = tools.probe(&p)?;
+    ensure!(
+        (info.width, info.height) == (180, 320),
+        "portrait join {info:?}"
+    );
+    println!("PASS phone clip with rotation flag stays portrait when joined");
+
+    let surround = dir.join("surround 5.1(side).mkv");
+    let audio = "anoisesrc=r=48000:d=0.5,aformat=channel_layouts=5.1(side)";
+    generate(
+        tools,
+        &["-f", "lavfi", "-i", audio, "-c:a", "ac3"],
+        &surround,
+    )?;
+    for (format, channels) in [("opus", 6), ("ogg", 6), ("wma", 2)] {
+        let info = tools.probe(&one(&surround, with("surround", format))?)?;
+        ensure!(info.channels == channels, "{format} surround {info:?}");
+    }
+    for rate in ["8000", "22050", "96000"] {
+        let wav = dir.join(format!("mono {rate}.wav"));
+        let tone = format!("sine=r={rate}:d=0.5");
+        generate(tools, &["-f", "lavfi", "-i", &tone], &wav)?;
+        for format in crate::settings::AUDIO_FORMATS {
+            one(&wav, with("sample-rates", format)).with_context(|| format!("{rate} {format}"))?;
+        }
+    }
+    println!("PASS 5.1(side) surround and 8/22.05/96 kHz sources to every audio format");
+
+    let logo = dir.join("transparent.png");
+    let draw = "color=red@0:s=60x40,format=rgba,drawbox=x=30:c=blue@1:replace=1:t=fill";
+    let args = ["-f", "lavfi", "-i", draw, "-frames:v", "1", "-update", "1"];
+    generate(tools, &args, &logo)?;
+    for format in ["jpg", "bmp"] {
+        let p = one(&logo, with("transparent", format))?;
+        let (clear, solid) = (pixel(tools, &p, 4, 20)?, pixel(tools, &p, 50, 20)?);
+        ensure!(
+            clear.iter().all(|v| *v > 245) && solid[2] > 200 && solid[0] < 60,
+            "{format} background {clear:?} {solid:?}"
+        );
+    }
+    let info = tools.probe(&one(&logo, with("transparent", "gif"))?)?;
+    ensure!((info.width, info.height) == (60, 40), "still GIF {info:?}");
+    println!("PASS transparent PNG on white for JPG/BMP, still GIF at source size");
+
+    let text = "1\n00:00:00,000 --> 00:00:01,900\n中文字幕\n";
+    let utf8 = dir.join("utf8.srt");
+    std::fs::write(&utf8, text)?;
+    let utf16 = dir.join("utf16.srt");
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    std::fs::write(&utf16, bytes)?;
+    let gbk = dir.join("gbk.srt");
+    let (head, _) = text.split_once("中文字幕").context("text")?;
+    let mut bytes = head.as_bytes().to_vec();
+    bytes.extend(b"\xd6\xd0\xce\xc4\xd7\xd6\xc4\xbb\n");
+    std::fs::write(&gbk, bytes)?;
+    let mut burned = Vec::new();
+    for sub in [&utf8, &utf16, &gbk] {
+        for format in ["mp4", "mkv"] {
+            let mut s = with("subtitle-encodings", format);
+            s.subtitle_mode = "copy".into();
+            s.subtitle_path = sub.clone();
+            let bytes = std::fs::read(one(source, s)?)?;
+            let wanted = "中文字幕".as_bytes();
+            ensure!(
+                bytes.windows(wanted.len()).any(|w| w == wanted),
+                "{} is garbled in {format}",
+                sub.display()
+            );
+        }
+        let mut s = with("subtitle-encodings", "bmp");
+        s.subtitle_mode = "burn".into();
+        s.subtitle_path = sub.clone();
+        s.subtitle_size = 60;
+        burned.push(std::fs::read(one(source, s)?)?);
+    }
+    ensure!(
+        burned[0] == burned[1] && burned[0] == burned[2],
+        "burned text differs"
+    );
+    let titled = dir.join("mov_text.mp4");
+    let sub_arg = utf8.to_string_lossy().to_string();
+    let args = [
+        "-i",
+        &source_arg,
+        "-i",
+        &sub_arg,
+        "-c",
+        "copy",
+        "-c:s",
+        "mov_text",
+    ];
+    generate(tools, &args, &titled)?;
+    let mut s = with("subtitle-encodings", "mkv");
+    s.subtitle_mode = "copy".into();
+    let info = tools.probe(&one(&titled, s)?)?;
+    ensure!(info.subtitles == ["subrip"], "MP4 subtitle to MKV {info:?}");
+    println!("PASS UTF-8/UTF-16/GBK subtitles detected, MP4 subtitle track to MKV");
+    Ok(())
+}
 pub fn run() -> Result<()> {
     let tools = Tools::discover().context("FFmpeg / ffprobe missing")?;
     let root = std::env::var_os("FW_TEST_DIR")
@@ -568,6 +715,7 @@ pub fn run() -> Result<()> {
     )?;
     ensure!(pieces.len() == 2, "split count");
     println!("PASS equal video split: 2 files");
+    real_world_sources(&tools, &root, &source)?;
     let s = output_settings(&root, "non-overwrite");
     let first = run_case(&tools, &inputs, s.clone(), Operation::Convert)?.remove(0);
     let before = std::fs::read(&first)?;

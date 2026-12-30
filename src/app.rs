@@ -413,7 +413,10 @@ impl Workbench {
             .map_err(|_| anyhow::anyhow!("声道数超出范围"))?;
         s.subtitle_path = PathBuf::from(get("subtitle_path"));
         s.subtitle_stream = parse_u32("subtitle_stream", "字幕流编号")?;
-        s.subtitle_encoding = get("subtitle_encoding");
+        s.subtitle_encoding = match get("subtitle_encoding").trim() {
+            v if v.is_empty() || v.eq_ignore_ascii_case("auto") => "auto".into(),
+            v => v.to_uppercase(),
+        };
         s.subtitle_font = get("subtitle_font");
         s.subtitle_size = parse_u32("subtitle_size", "字幕字号")?;
         s.subtitle_color = get("subtitle_color").trim().to_uppercase();

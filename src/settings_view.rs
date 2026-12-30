@@ -102,7 +102,7 @@ pub fn setting_fields(s: &Settings) -> Vec<(&'static str, String, &'static str)>
         (
             "subtitle_encoding",
             s.subtitle_encoding.clone(),
-            "UTF-8 / GB18030 / BIG5",
+            "auto / UTF-8 / GB18030 / BIG5",
         ),
         ("subtitle_font", s.subtitle_font.clone(), "字体名称"),
         ("subtitle_size", s.subtitle_size.to_string(), "字号 6–200"),

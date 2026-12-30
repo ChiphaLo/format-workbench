@@ -187,7 +187,7 @@ impl Default for Settings {
             subtitle_mode: "none".into(),
             subtitle_path: PathBuf::new(),
             subtitle_stream: 0,
-            subtitle_encoding: "UTF-8".into(),
+            subtitle_encoding: "auto".into(),
             subtitle_font: "Microsoft YaHei".into(),
             subtitle_size: 24,
             subtitle_color: "FFFFFF".into(),
@@ -566,8 +566,16 @@ impl Settings {
                 {
                     bail!("字体名称含不支持的标点");
                 }
-                if !["UTF-8", "UTF-16", "GB18030", "GBK", "BIG5", "WINDOWS-1252"]
-                    .contains(&self.subtitle_encoding.as_str())
+                if ![
+                    "auto",
+                    "UTF-8",
+                    "UTF-16",
+                    "GB18030",
+                    "GBK",
+                    "BIG5",
+                    "WINDOWS-1252",
+                ]
+                .contains(&self.subtitle_encoding.as_str())
                 {
                     bail!("字幕字符编码无效");
                 }
@@ -633,6 +641,34 @@ pub fn audio_compatible(f: &str, c: &str) -> bool {
         "ac3" => ["ac3", "eac3"].contains(&c),
         _ => false,
     }
+}
+/// Guesses the encoding of a subtitle file: a byte-order mark or valid UTF-8 is certain, anything
+/// else is almost always GBK/GB18030 for the Chinese subtitles this app is used with.
+pub fn detect_subtitle_encoding(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        "UTF-16"
+    } else if std::str::from_utf8(bytes).is_ok() {
+        "UTF-8"
+    } else {
+        "GB18030"
+    }
+}
+/// Decodes UTF-16 text by its byte-order mark; little endian when there is none.
+pub fn utf16_text(bytes: &[u8]) -> String {
+    let big = bytes.starts_with(&[0xfe, 0xff]);
+    let units = bytes
+        .chunks_exact(2)
+        .map(|b| {
+            if big {
+                u16::from_be_bytes([b[0], b[1]])
+            } else {
+                u16::from_le_bytes([b[0], b[1]])
+            }
+        })
+        .collect::<Vec<_>>();
+    String::from_utf16_lossy(&units)
+        .trim_start_matches('\u{feff}')
+        .to_owned()
 }
 /// Seconds (`90`, `12.5`) or `分:秒` / `时:分:秒`. Only the last part may have a fraction, and
 /// every part after the first must be below 60, so `1:75` and `1.5:30` are rejected.
@@ -785,6 +821,17 @@ mod tests {
         for bad in ["A=B", "Arial,Bold", "a:b", "x;y", "[x]", "it's"] {
             assert!(burn(bad).validate().is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn subtitle_encoding_is_detected() {
+        assert_eq!(detect_subtitle_encoding("字幕".as_bytes()), "UTF-8");
+        assert_eq!(detect_subtitle_encoding(b"\xff\xfe1\0"), "UTF-16");
+        // "中文字幕" in GBK.
+        let gbk = b"\xd6\xd0\xce\xc4\xd7\xd6\xc4\xbb";
+        assert_eq!(detect_subtitle_encoding(gbk), "GB18030");
+        assert_eq!(utf16_text(b"\xff\xfe\x2d\x4e\x0a\x00"), "中\n");
+        assert_eq!(utf16_text(b"\xfe\xff\x4e\x2d"), "中");
+        assert_eq!(utf16_text(b"\x2d\x4e"), "中");
     }
     #[test]
     fn parse_colon_times() {

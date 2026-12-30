@@ -1,7 +1,7 @@
 use crate::{
     core::{self, Event, MediaInfo, Tools},
     encoder::{self, Group},
-    settings::Settings,
+    settings::{self, Settings},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -103,12 +103,15 @@ impl Drop for Scratch {
 }
 fn normalized(p: &Path) -> Result<PathBuf> {
     let p = std::path::absolute(p)?;
-    if let Some(s) = p.to_str() {
-        if let Some(s) = s.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(s));
-        }
+    Ok(p.to_str().map(plain_path).unwrap_or(p))
+}
+/// Undoes the `\\?\` form that `canonicalize` returns on Windows, including network shares.
+pub fn plain_path(s: &str) -> PathBuf {
+    if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else {
+        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s))
     }
-    Ok(p)
 }
 fn prepared(s: &Settings) -> Result<Settings> {
     let mut s = s.clone();
@@ -128,7 +131,31 @@ fn prepared(s: &Settings) -> Result<Settings> {
             *path = normalized(path)?;
         }
     }
+    if subtitle_active && s.subtitle_encoding == "auto" && !s.subtitle_path.as_os_str().is_empty() {
+        let bytes = fs::read(&s.subtitle_path).context("无法读取字幕文件")?;
+        s.subtitle_encoding = settings::detect_subtitle_encoding(&bytes).into();
+    }
     Ok(s)
+}
+/// FFmpeg's own UTF-16 reader garbles files with bare LF line ends, so such subtitles are handed
+/// over as a UTF-8 copy in the scratch directory.
+fn decode_utf16_subtitle(s: &mut Settings, scratch: &Scratch) -> Result<()> {
+    if s.subtitle_mode == "none"
+        || s.audio()
+        || s.subtitle_encoding != "UTF-16"
+        || s.subtitle_path.as_os_str().is_empty()
+    {
+        return Ok(());
+    }
+    let bytes = fs::read(&s.subtitle_path).context("无法读取字幕文件")?;
+    let copy = scratch
+        .0
+        .join("subtitle")
+        .with_extension(s.subtitle_path.extension().unwrap_or("srt".as_ref()));
+    fs::write(&copy, settings::utf16_text(&bytes))?;
+    s.subtitle_path = copy;
+    s.subtitle_encoding = "UTF-8".into();
+    Ok(())
 }
 fn check(tools: &Tools, s: &Settings, info: &MediaInfo) -> Result<()> {
     s.validate()?;
@@ -440,12 +467,13 @@ fn convert(
     span: f32,
     tag: &str,
 ) -> Result<Option<PathBuf>> {
-    let s = prepared(settings)?;
+    let mut s = prepared(settings)?;
     let input = normalized(path)?;
     let info = tools.probe(&input)?;
     check(tools, &s, &info)?;
     let _ = tx.send(Event::Started(id, info.clone()));
     let scratch = Scratch::new(&s.output_dir, id)?;
+    decode_utf16_subtitle(&mut s, &scratch)?;
     let duration = (s.end.unwrap_or(info.duration).min(if info.duration > 0. {
         info.duration
     } else {
@@ -581,7 +609,7 @@ fn group(
     if jobs.len() < 2 {
         bail!("拼接、混流和混音至少需要两个待处理文件");
     }
-    let s = prepared(&jobs[0].2)?;
+    let mut s = prepared(&jobs[0].2)?;
     let paths = jobs
         .iter()
         .map(|j| normalized(&j.1))
@@ -612,6 +640,7 @@ fn group(
     }
     let ids = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
     let scratch = Scratch::new(&s.output_dir, ids[0])?;
+    decode_utf16_subtitle(&mut s, &scratch)?;
     let duration = (s.end.unwrap_or(base_duration).min(base_duration) - s.start) / s.speed;
     let result = render(
         tools,
@@ -659,6 +688,17 @@ mod tests {
             && a.iter()
                 .zip(b)
                 .all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9)
+    }
+    #[test]
+    fn windows_verbatim_paths_become_plain_ones() {
+        for (from, to) in [
+            (r"\\?\C:\视频\a.mp4", r"C:\视频\a.mp4"),
+            (r"\\?\UNC\nas\media\a.mp4", r"\\nas\media\a.mp4"),
+            (r"\\nas\media\a.mp4", r"\\nas\media\a.mp4"),
+            ("/home/a.mp4", "/home/a.mp4"),
+        ] {
+            assert_eq!(plain_path(from), PathBuf::from(to));
+        }
     }
     #[test]
     fn split_by_time_has_no_sliver_tail() {
