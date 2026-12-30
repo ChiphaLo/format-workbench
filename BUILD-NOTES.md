@@ -42,3 +42,16 @@ GUI 交互改版（PR #1）和审阅遗留项修复之后，以下内容已验�
 - Linux（Rust 1.100.1）：`cargo test --locked` 43 项通过；`--self-test` 使用系统 FFmpeg 通过，最后 `SELF TEST OK`。
 - Windows：在 Linux 上 `cargo check --locked --target x86_64-pc-windows-msvc` 和 `x86_64-pc-windows-gnu` 均通过，无编译警告；MinGW 能链接出 exe。
 - **尚未在 Windows 上实际运行**：MSVC 发布构建、Windows 上的单测和 `--self-test`、GUI 操作都需要在 Windows 机器上重新跑。
+
+## 0.1.0 之后的改动（2026-12-31）
+
+用真实素材逐种转换，先记录失败，再修复；每一项都进了 `--self-test`：
+
+- 修复：奇数边长转 H.264/HEVC；5.1(side) 音频转 Opus/WMA/WebM/WMV；8、22.05、96 kHz 音频转 OGG/WMA；静态图转 GIF；小图转 GIF 被放大；透明图转 JPG/BMP 背景变色；GBK 与 UTF-16 字幕封装失败或乱码；MP4 内嵌字幕封装进 MKV；竖拍视频拼接后变横；MKV 源两遍编码在第二遍失败或卡住；转换途中关窗口会留下 FFmpeg 进程和临时文件；Windows 网络共享路径还原错误。
+- 新增：目标大小、只换容器、选音轨、保留全部内嵌字幕、保留封面、更多输入扩展名、输出到源文件旁、文件名后缀、最多 8 个并行、剩余时间与完成小结、转换途中添加文件、清除已完成、删除预设、手动指定 FFmpeg 位置。
+
+验证情况：
+
+- Linux（Rust 1.100.1，FFmpeg 6.1.1）：58 项单测通过，`--self-test` 通过；在虚拟桌面上实际操作过队列、六个设置页、目标大小、只换容器、输出到源文件旁、预设保存与删除、缺少 FFmpeg 的提示、转换途中关窗口。
+- 文件选择对话框、拖放、转换途中添加文件没有在界面上实测。
+- Windows：`.github/workflows/ci.yml` 会在 GitHub 的 Windows 机器上构建、跑单测和自检、启动窗口并截图。结果以仓库的 Actions 页面为准；在它跑完之前，这一版不能算在 Windows 上验证过。

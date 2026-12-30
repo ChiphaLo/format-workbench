@@ -316,7 +316,7 @@ fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
     }
     // Matroska rounds timestamps to milliseconds, which used to give the passes different frames.
     let rounded = dir.join("rounded timestamps.mkv");
-    let args = "-f lavfi -i testsrc2=size=320x180:rate=30 -t 14 -c:v libx264 -pix_fmt yuv420p";
+    let args = "-f lavfi -i testsrc2=size=320x180:rate=30 -f lavfi -i sine=r=44100 -t 14 -c:v libx264 -pix_fmt yuv420p -c:a aac";
     generate(tools, &args.split(' ').collect::<Vec<_>>(), &rounded)?;
     for format in ["mp4", "avi"] {
         let mut s = with("two-pass-mkv", format);
