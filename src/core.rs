@@ -105,6 +105,18 @@ impl Tools {
             .or_else(|| find_tool("ffprobe"))?;
         Some(Self { ffmpeg, ffprobe })
     }
+    /// FFmpeg and ffprobe in a folder the user picked, or in its `bin` (the layout of the
+    /// official archives).
+    pub fn in_folder(folder: &Path) -> Option<Self> {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        [folder.to_path_buf(), folder.join("bin")]
+            .into_iter()
+            .map(|p| Self {
+                ffmpeg: p.join(format!("ffmpeg{suffix}")),
+                ffprobe: p.join(format!("ffprobe{suffix}")),
+            })
+            .find(|t| t.ffmpeg.is_file() && t.ffprobe.is_file())
+    }
     pub fn probe(&self, path: &Path) -> Result<MediaInfo> {
         let output = hidden(&self.ffprobe)
             .args([
@@ -253,6 +265,22 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| dirs.into_iter().map(|p| p.join(&exe)).find(|p| p.is_file()))
+        .map(behind_shim)
+}
+/// Chocolatey and Scoop put small launchers on PATH. Stopping a launcher leaves the real FFmpeg
+/// running, so use the program it points to when it is where these tools install it.
+fn behind_shim(found: PathBuf) -> PathBuf {
+    let real = || {
+        let (folder, exe) = (found.parent()?, found.file_name()?);
+        let base = folder.parent()?;
+        let bin = match folder.file_name()?.to_str()?.to_lowercase().as_str() {
+            "bin" if base.join("lib/ffmpeg").is_dir() => base.join("lib/ffmpeg/tools/ffmpeg/bin"),
+            "shims" => base.join("apps/ffmpeg/current/bin"),
+            _ => return None,
+        };
+        Some(bin.join(exe)).filter(|p| p.is_file())
+    };
+    real().unwrap_or(found)
 }
 pub fn hidden(exe: &Path) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -379,6 +407,38 @@ mod tests {
             collect_files(vec![picked.clone()]),
             vec![canon(media.join("b.mp3"))]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn ffmpeg_is_found_in_a_chosen_folder_and_behind_launchers() {
+        let root = std::env::temp_dir().join(format!("fw-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let (ffmpeg, ffprobe) = (format!("ffmpeg{suffix}"), format!("ffprobe{suffix}"));
+        let put = |folder: PathBuf, name: &str| {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(name), b"x").unwrap();
+            folder.join(name)
+        };
+        put(root.join("release/bin"), &ffmpeg);
+        assert!(
+            Tools::in_folder(&root.join("release")).is_none(),
+            "ffprobe missing"
+        );
+        put(root.join("release/bin"), &ffprobe);
+        for folder in ["release", "release/bin"] {
+            let tools = Tools::in_folder(&root.join(folder)).unwrap();
+            assert_eq!(tools.ffprobe, root.join("release/bin").join(&ffprobe));
+        }
+        for (launcher, real) in [
+            ("choco/bin", "choco/lib/ffmpeg/tools/ffmpeg/bin"),
+            ("scoop/shims", "scoop/apps/ffmpeg/current/bin"),
+        ] {
+            let real = put(root.join(real), &ffmpeg);
+            assert_eq!(behind_shim(put(root.join(launcher), &ffmpeg)), real);
+        }
+        let plain = root.join("release/bin").join(&ffmpeg);
+        assert_eq!(behind_shim(plain.clone()), plain);
         let _ = fs::remove_dir_all(root);
     }
     #[test]

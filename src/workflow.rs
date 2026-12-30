@@ -30,6 +30,32 @@ pub enum Operation {
     SplitCount(u32),
 }
 
+/// Keeps Windows from going to sleep while files are being converted. The request belongs to the
+/// thread that made it and is withdrawn on drop.
+struct KeepAwake;
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+impl KeepAwake {
+    fn new() -> Self {
+        // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        #[cfg(windows)]
+        unsafe {
+            SetThreadExecutionState(0x8000_0000 | 1);
+        }
+        Self
+    }
+}
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            SetThreadExecutionState(0x8000_0000);
+        }
+    }
+}
 pub fn run(
     tools: Tools,
     jobs: Vec<(usize, PathBuf, Settings)>,
@@ -38,6 +64,7 @@ pub fn run(
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
 ) {
+    let _awake = KeepAwake::new();
     if matches!(operation, Operation::Join | Operation::Mux | Operation::Mix) {
         let ids = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
         match group(&tools, &jobs, operation, &cancel, &tx) {
