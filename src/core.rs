@@ -329,7 +329,14 @@ pub fn run_batch(
         .into_iter()
         .map(|(id, p)| (id, p, settings.clone()))
         .collect();
-    crate::workflow::run(tools, jobs, crate::workflow::Operation::Convert, cancel, tx);
+    crate::workflow::run(
+        tools,
+        jobs,
+        crate::workflow::Operation::Convert,
+        1,
+        cancel,
+        tx,
+    );
 }
 fn parse_ratio(s: &str) -> f64 {
     let mut p = s.split('/');

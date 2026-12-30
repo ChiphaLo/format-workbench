@@ -44,6 +44,7 @@ fn run_case(
             .map(|(id, p)| (id, p.clone(), s.clone()))
             .collect(),
         operation,
+        3,
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -300,6 +301,36 @@ fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
         );
     }
     println!("PASS cover art kept in MP3/M4A/FLAC, also when trimmed");
+    for (codec, format, target) in [("auto", "mp4", 0.15), ("libvpx-vp9", "webm", 0.12)] {
+        let mut s = with("target-size", format);
+        s.video_codec = codec.into();
+        s.bitrate = 64;
+        s.video_rate_mode = "size".into();
+        s.target_size = target;
+        let size = tools.probe(&one(source, s)?)?.size as f64 / 1e6;
+        ensure!(
+            size <= target && size > target * 0.4,
+            "size {size} of {target}"
+        );
+        println!("PASS target size {target} MB in {format}: {size:.3} MB");
+    }
+    let mut s = with("too-small", "mp4");
+    s.video_rate_mode = "size".into();
+    s.target_size = 0.1;
+    s.bitrate = 384;
+    let e = one(source, s).unwrap_err().to_string();
+    ensure!(e.contains("至少约"), "too small a target: {e}");
+
+    let batch = (0..5)
+        .map(|i| -> Result<PathBuf> {
+            let p = dir.join(format!("batch {i}.wav"));
+            std::fs::copy(dir.join("mono 22050.wav"), &p)?;
+            Ok(p)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let outputs = run_case(tools, &batch, with("parallel", "mp3"), Operation::Convert)?;
+    ensure!(outputs.len() == 5, "parallel batch lost files");
+    println!("PASS five files on three parallel workers");
     println!("PASS UTF-8/UTF-16/GBK subtitles detected, MP4 subtitle track to MKV");
     Ok(())
 }

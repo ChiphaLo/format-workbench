@@ -5,13 +5,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::Sender,
     },
@@ -33,6 +34,7 @@ pub fn run(
     tools: Tools,
     jobs: Vec<(usize, PathBuf, Settings)>,
     operation: Operation,
+    parallel: usize,
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
 ) {
@@ -56,32 +58,42 @@ pub fn run(
             }
         }
     } else {
-        for (id, path, s) in jobs {
-            if cancel.load(Ordering::Relaxed) {
-                break;
+        let workers = parallel.clamp(1, jobs.len().max(1));
+        let queue = Mutex::new(VecDeque::from(jobs));
+        let work = |tx: Sender<Event>| {
+            while !cancel.load(Ordering::Relaxed) {
+                let Some((id, path, s)) = queue.lock().unwrap().pop_front() else {
+                    break;
+                };
+                let result = match operation {
+                    Operation::SplitTime(_) | Operation::SplitCount(_) => {
+                        split(&tools, id, &path, &s, operation, &cancel, &tx)
+                    }
+                    _ => convert(&tools, id, &path, &s, &cancel, &tx, 0., 1., None)
+                        .map(|p| p.map(|p| vec![p])),
+                };
+                match result {
+                    Ok(Some(mut paths)) if paths.len() == 1 => {
+                        let _ = tx.send(Event::Done(id, paths.remove(0)));
+                    }
+                    Ok(Some(paths)) => {
+                        let _ = tx.send(Event::DoneMany(id, paths));
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(Event::Cancelled(id));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::Failed(id, format!("{e:#}")));
+                    }
+                }
             }
-            let result = match operation {
-                Operation::SplitTime(_) | Operation::SplitCount(_) => {
-                    split(&tools, id, &path, &s, operation, &cancel, &tx)
-                }
-                _ => convert(&tools, id, &path, &s, &cancel, &tx, 0., 1., "converted")
-                    .map(|p| p.map(|p| vec![p])),
-            };
-            match result {
-                Ok(Some(mut paths)) if paths.len() == 1 => {
-                    let _ = tx.send(Event::Done(id, paths.remove(0)));
-                }
-                Ok(Some(paths)) => {
-                    let _ = tx.send(Event::DoneMany(id, paths));
-                }
-                Ok(None) => {
-                    let _ = tx.send(Event::Cancelled(id));
-                }
-                Err(e) => {
-                    let _ = tx.send(Event::Failed(id, format!("{e:#}")));
-                }
+        };
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                scope.spawn(|| work(tx));
             }
-        }
+        });
     }
     let _ = tx.send(Event::Finished);
 }
@@ -113,9 +125,14 @@ pub fn plain_path(s: &str) -> PathBuf {
         PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s))
     }
 }
-fn prepared(s: &Settings) -> Result<Settings> {
+fn prepared(s: &Settings, input: &Path) -> Result<Settings> {
     let mut s = s.clone();
     s.validate()?;
+    if s.output_beside
+        && let Some(folder) = input.parent()
+    {
+        s.output_dir = folder.to_path_buf();
+    }
     s.output_dir = normalized(&s.output_dir)?;
     // Inactive attachments must not block an unrelated audio conversion or a disabled subtitle mode.
     let visual = s.video() || s.image();
@@ -378,11 +395,16 @@ fn verify(tools: &Tools, path: &Path, s: &Settings, input: &MediaInfo) -> Result
 }
 fn publish(temp: &Path, input: &Path, s: &Settings, tag: &str) -> Result<PathBuf> {
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = if tag.is_empty() {
+        stem.into_owned()
+    } else {
+        format!("{stem}_{tag}")
+    };
     for n in 0..10000 {
         let name = if n == 0 {
-            format!("{stem}_{tag}.{}", s.format)
+            format!("{stem}.{}", s.format)
         } else {
-            format!("{stem}_{tag}_{n}.{}", s.format)
+            format!("{stem}_{n}.{}", s.format)
         };
         let p = s.output_dir.join(name);
         // `create_new` reserves the name without overwriting anything; the verified temp file
@@ -467,6 +489,42 @@ fn render(
     }
     Ok(Some(temp))
 }
+/// Runs `render`; in the target-size mode the bitrate is computed first and, when the result is
+/// still too large (short clips miss their average), lowered in proportion and tried again.
+fn render_to_size(
+    s: &Settings,
+    duration: f64,
+    audio_tracks: usize,
+    tx: &Sender<Event>,
+    render: impl Fn(&Settings) -> Result<Option<PathBuf>>,
+) -> Result<Option<PathBuf>> {
+    let mut fitted = s.with_size_budget(duration, audio_tracks)?;
+    if s.video_rate_mode != "size" || !s.video() {
+        return render(&fitted);
+    }
+    let limit = s.target_size * 1e6;
+    for attempt in 1..=4 {
+        let Some(temp) = render(&fitted)? else {
+            return Ok(None);
+        };
+        let size = fs::metadata(&temp)?.len() as f64;
+        if size <= limit {
+            return Ok(Some(temp));
+        }
+        if attempt == 4 || fitted.video_bitrate <= 16 {
+            break;
+        }
+        let audio = fitted.bitrate as f64 * audio_tracks as f64;
+        let next = (fitted.video_bitrate as f64 + audio) * limit / size * 0.96 - audio;
+        fitted.video_bitrate = (next as u32).clamp(16, fitted.video_bitrate * 9 / 10 + 1);
+        fs::remove_file(&temp)?;
+        let _ = tx.send(Event::Phase("超出目标大小，降低码率重新压缩".into()));
+    }
+    bail!(
+        "压缩后仍超过 {} MB；请降低分辨率或帧率、缩短选段，或调高目标大小",
+        encoder::number(s.target_size)
+    )
+}
 fn convert(
     tools: &Tools,
     id: usize,
@@ -476,10 +534,10 @@ fn convert(
     tx: &Sender<Event>,
     offset: f32,
     span: f32,
-    tag: &str,
+    tag: Option<&str>,
 ) -> Result<Option<PathBuf>> {
-    let mut s = prepared(settings)?;
     let input = normalized(path)?;
+    let mut s = prepared(settings, &input)?;
     let info = tools.probe(&input)?;
     check(tools, &s, &info)?;
     let _ = tx.send(Event::Started(id, info.clone()));
@@ -492,22 +550,30 @@ fn convert(
     }) - s.start)
         .max(0.)
         / s.speed;
-    let result = render(
-        tools,
-        &[id],
-        &s,
-        &scratch,
-        duration,
-        offset,
-        span,
-        cancel,
-        tx,
-        |out, pass| encoder::build(&input, out, &s, Some(&info), pass, Some(Path::new("pass"))),
-    )?;
-    let Some(temp) = result else {
+    let tracks = match (info.audio, s.all_audio_streams) {
+        (false, _) => 0,
+        (true, true) => info.audio_streams,
+        _ => 1,
+    };
+    let temp = render_to_size(&s, duration, tracks, tx, |s| {
+        render(
+            tools,
+            &[id],
+            s,
+            &scratch,
+            duration,
+            offset,
+            span,
+            cancel,
+            tx,
+            |out, pass| encoder::build(&input, out, s, Some(&info), pass, Some(Path::new("pass"))),
+        )
+    })?;
+    let Some(temp) = temp else {
         return Ok(None);
     };
     verify(tools, &temp, &s, &info)?;
+    let tag = tag.unwrap_or(&s.name_suffix);
     Ok(Some(publish(&temp, &input, &s, tag)?))
 }
 fn split(
@@ -548,7 +614,7 @@ fn split(
             tx,
             i as f32 / count as f32,
             1. / count as f32,
-            &format!("part{:03}", i + 1),
+            Some(&format!("part{:03}", i + 1)),
         );
         match result {
             Ok(Some(p)) => paths.push(p),
@@ -620,7 +686,7 @@ fn group(
     if jobs.len() < 2 {
         bail!("拼接、混流和混音至少需要两个待处理文件");
     }
-    let mut s = prepared(&jobs[0].2)?;
+    let mut s = prepared(&jobs[0].2, &normalized(&jobs[0].1)?)?;
     let paths = jobs
         .iter()
         .map(|j| normalized(&j.1))
@@ -653,29 +719,28 @@ fn group(
     let scratch = Scratch::new(&s.output_dir, ids[0])?;
     decode_utf16_subtitle(&mut s, &scratch)?;
     let duration = (s.end.unwrap_or(base_duration).min(base_duration) - s.start) / s.speed;
-    let result = render(
-        tools,
-        &ids,
-        &s,
-        &scratch,
-        duration,
-        0.,
-        1.,
-        cancel,
-        tx,
-        |out, pass| {
-            encoder::build_group(
-                &paths,
-                &infos,
-                group,
-                out,
-                &s,
-                pass,
-                Some(Path::new("pass")),
-            )
-        },
-    )?;
-    let Some(temp) = result else {
+    let tracks = match group {
+        Group::Mux if s.all_audio_streams => infos[1..].iter().map(|i| i.audio_streams).sum(),
+        Group::Mux => infos.len() - 1,
+        _ => 1,
+    };
+    let temp = render_to_size(&s, duration, tracks, tx, |s| {
+        render(
+            tools,
+            &ids,
+            s,
+            &scratch,
+            duration,
+            0.,
+            1.,
+            cancel,
+            tx,
+            |out, pass| {
+                encoder::build_group(&paths, &infos, group, out, s, pass, Some(Path::new("pass")))
+            },
+        )
+    })?;
+    let Some(temp) = temp else {
         return Ok(None);
     };
     verify(tools, &temp, &s, &combined)?;
@@ -771,6 +836,26 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
     #[test]
+    fn output_can_sit_beside_the_source_without_replacing_it() {
+        let s = Settings {
+            output_beside: true,
+            name_suffix: String::new(),
+            ..Default::default()
+        };
+        let root = std::env::temp_dir().join(format!("fw-beside-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let input = root.join("clip.mp4");
+        fs::write(&input, b"source").unwrap();
+        let s = prepared(&s, &input).unwrap();
+        assert_eq!(s.output_dir, root);
+        let temp = root.join("temp");
+        fs::write(&temp, b"new").unwrap();
+        let p = publish(&temp, &input, &s, &s.name_suffix).unwrap();
+        assert_eq!(p, root.join("clip_1.mp4"));
+        assert_eq!(fs::read(&input).unwrap(), b"source");
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn ignores_inactive_attachments() {
         let missing = PathBuf::from("__nonexistent_format_workbench_asset_9e03.png");
         let s = Settings {
@@ -780,16 +865,16 @@ mod tests {
             watermark_path: missing.clone(),
             ..Default::default()
         };
-        assert!(prepared(&s).is_ok());
+        assert!(prepared(&s, Path::new("in.mp4")).is_ok());
         let s = Settings {
             subtitle_path: missing.clone(),
             ..Default::default()
         };
-        assert!(prepared(&s).is_ok());
+        assert!(prepared(&s, Path::new("in.mp4")).is_ok());
         let s = Settings {
             watermark_path: missing,
             ..Default::default()
         };
-        assert!(prepared(&s).is_err());
+        assert!(prepared(&s, Path::new("in.mp4")).is_err());
     }
 }

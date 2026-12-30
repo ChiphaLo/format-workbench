@@ -535,13 +535,16 @@ impl Workbench {
                 j.error = format!("已跳过：{reason}");
             }
         }
+        let parallel = settings.parallel as usize;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         self.running = true;
         self.info("正在转换…");
-        std::thread::spawn(move || crate::workflow::run(tools, jobs, operation, cancel, tx));
+        std::thread::spawn(move || {
+            crate::workflow::run(tools, jobs, operation, parallel, cancel, tx)
+        });
         self.poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
