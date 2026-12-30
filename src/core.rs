@@ -10,11 +10,24 @@ use std::{
 #[cfg(test)]
 use crate::settings::FORMATS;
 pub use crate::settings::Settings;
-pub const EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "ts", "mts", "mpg", "mpeg", "mp3",
-    "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "ac3", "png", "jpg", "jpeg", "webp",
-    "gif", "bmp", "tif", "tiff", "avif",
+/// Input extensions by kind; the queue filter and icons use the same lists.
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "f4v", "m4v", "ts", "mts", "m2ts", "mpg",
+    "mpeg", "vob", "3gp", "3g2", "ogv", "asf", "rm", "rmvb", "mxf", "dv",
 ];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "m4a", "m4b", "m4r", "aac", "wav", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff",
+    "ac3", "eac3", "dts", "mka", "ape", "wv", "tta", "amr", "caf",
+];
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "tif", "tiff", "avif", "ico",
+];
+fn supported(extension: &str) -> bool {
+    let e = extension.to_lowercase();
+    [VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS]
+        .iter()
+        .any(|list| list.contains(&e.as_str()))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -245,7 +258,7 @@ pub fn collect_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         } else if p.is_file()
             && p.extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| EXTENSIONS.contains(&s.to_lowercase().as_str()))
+                .is_some_and(supported)
         {
             if let Ok(p) = fs::canonicalize(p) {
                 if seen.insert(p.clone()) {

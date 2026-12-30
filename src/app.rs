@@ -2719,10 +2719,13 @@ fn extension(p: &Path) -> String {
         .to_uppercase()
 }
 fn kind(p: &Path) -> usize {
-    match extension(p).as_str() {
-        "MP3" | "M4A" | "AAC" | "WAV" | "FLAC" | "OGG" | "OPUS" | "WMA" | "AIFF" | "AC3" => 2,
-        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP" | "TIF" | "TIFF" | "AVIF" => 3,
-        _ => 1,
+    let e = extension(p).to_lowercase();
+    if core::AUDIO_EXTENSIONS.contains(&e.as_str()) {
+        2
+    } else if core::IMAGE_EXTENSIONS.contains(&e.as_str()) {
+        3
+    } else {
+        1
     }
 }
 fn icon(p: &Path) -> &'static str {
@@ -3022,6 +3025,18 @@ mod tests {
         assert!(operation_blocker(0, "png").is_none());
         assert!(group_input_blocker(2, &audio, 0, "mp4").is_some());
         assert!(group_input_blocker(2, &audio, 1, "mp4").is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn queue_kind_follows_the_extension() {
+        for (name, expected) in [
+            ("a.M2TS", 1),
+            ("a.rmvb", 1),
+            ("a.mka", 2),
+            ("a.AMR", 2),
+            ("a.jfif", 3),
+        ] {
+            assert_eq!(kind(Path::new(name)), expected, "{name}");
+        }
     }
     #[::core::prelude::v1::test]
     fn durations_show_hours_when_needed() {
