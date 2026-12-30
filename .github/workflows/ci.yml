@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.100.1
+  CARGO_TERM_COLOR: never
+
+jobs:
+  windows:
+    name: Windows 构建、单测、自检、界面启动
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          rustup default $env:RUST_VERSION
+      - name: 安装 FFmpeg
+        run: |
+          choco install ffmpeg -y --no-progress
+          ffmpeg -version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      - name: 单元测试
+        run: cargo test --locked
+      - name: 发布构建
+        run: ./build.ps1
+      - name: 转换自检
+        run: |
+          $env:FW_TEST_DIR = Join-Path $env:RUNNER_TEMP 'fw-self-test'
+          # GUI 子系统程序不会自动连接控制台，需要重定向输出并等待退出。
+          $p = Start-Process ./portable/FormatWorkbench.exe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput self-test.log -RedirectStandardError self-test.err
+          Get-Content self-test.log, self-test.err -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw "self-test exit code $($p.ExitCode)" }
+      - name: 启动界面并截图
+        run: ./tools/gui-smoke.ps1 -Out gui-smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: |
+            portable/FormatWorkbench.exe
+            self-test.log
+            self-test.err
+            gui-smoke/
+          if-no-files-found: ignore
+
+  linux:
+    name: Linux 格式检查、单测、自检
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libxkbcommon-dev libxkbcommon-x11-dev
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: FW_TEST_DIR="$RUNNER_TEMP/fw-self-test" cargo run --locked -- --self-test
