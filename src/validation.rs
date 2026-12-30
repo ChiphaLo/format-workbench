@@ -314,6 +314,10 @@ fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
         );
         println!("PASS target size {target} MB in {format}: {size:.3} MB");
     }
+    let mut s = with("copy-mismatch", "mp4");
+    s.video_codec = "copy".into();
+    let e = one(&odd, s).unwrap_err().to_string();
+    ensure!(e.contains("可以改选 MKV"), "container advice: {e}");
     let mut s = with("too-small", "mp4");
     s.video_rate_mode = "size".into();
     s.target_size = 0.1;

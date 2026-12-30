@@ -201,6 +201,9 @@ fn decode_utf16_subtitle(s: &mut Settings, scratch: &Scratch) -> Result<()> {
     s.subtitle_encoding = "UTF-8".into();
     Ok(())
 }
+fn or_none(codec: &str) -> &str {
+    if codec.is_empty() { "无" } else { codec }
+}
 fn check(tools: &Tools, s: &Settings, info: &MediaInfo) -> Result<()> {
     s.validate()?;
     if s.audio() && !info.audio {
@@ -596,6 +599,18 @@ fn convert(
             tx,
             |out, pass| encoder::build(&input, out, s, Some(&info), pass, Some(Path::new("pass"))),
         )
+    })
+    .map_err(|e| {
+        if s.video() && s.effective_video_codec() == "copy" || s.effective_audio_codec() == "copy" {
+            e.context(format!(
+                "{} 可能装不下源文件的编码（视频 {}，音频 {}）。可以改选 MKV，或改用「重新编码」",
+                s.format.to_uppercase(),
+                or_none(&info.video_codec),
+                or_none(&info.audio_codec)
+            ))
+        } else {
+            e
+        }
     })?;
     let Some(temp) = temp else {
         return Ok(None);
