@@ -26,7 +26,7 @@
 
 ## 开始使用
 
-目前没有现成的安装包，需要自己构建。
+Windows 可以直接下载 [0.1.0 发布版](https://github.com/ChiphaLo/format-workbench/releases/tag/v0.1.0) 的 `FormatWorkbench.exe`，装好 FFmpeg 就能运行。它是 2026 年 12 月 12 日的版本，不含之后的改动；想用最新功能需要自己构建：
 
 1. 装好 [Rust](https://rustup.rs) 1.100.1 或更新版本。Windows 还需要 Visual Studio 的 C++ 生成工具和 Windows SDK。
 2. 装好 FFmpeg（要同时有 `ffmpeg` 和 `ffprobe`），例如：
