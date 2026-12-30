@@ -522,10 +522,11 @@ fn render_to_size(
     s: &Settings,
     duration: f64,
     audio_tracks: usize,
+    sensible: f64,
     tx: &Sender<Event>,
     render: impl Fn(&Settings) -> Result<Option<PathBuf>>,
 ) -> Result<Option<PathBuf>> {
-    let mut fitted = s.with_size_budget(duration, audio_tracks)?;
+    let mut fitted = s.with_size_budget(duration, audio_tracks, sensible)?;
     if s.video_rate_mode != "size" || !s.video() {
         return render(&fitted);
     }
@@ -582,7 +583,7 @@ fn convert(
         (true, true) => info.audio_streams,
         _ => 1,
     };
-    let temp = render_to_size(&s, duration, tracks, tx, |s| {
+    let temp = render_to_size(&s, duration, tracks, info.sensible_bitrate(&s), tx, |s| {
         render(
             tools,
             &[id],
@@ -751,7 +752,7 @@ fn group(
         Group::Mux => infos.len() - 1,
         _ => 1,
     };
-    let temp = render_to_size(&s, duration, tracks, tx, |s| {
+    let temp = render_to_size(&s, duration, tracks, f64::INFINITY, tx, |s| {
         render(
             tools,
             &ids,

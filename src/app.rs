@@ -40,6 +40,8 @@ enum State {
     Done,
     Failed,
     Cancelled,
+    /// Cannot become the chosen format, so the batch left it alone.
+    Skipped,
 }
 struct Job {
     id: usize,
@@ -74,6 +76,7 @@ impl Job {
             }
             State::Failed => "处理失败".into(),
             State::Cancelled => "已取消".into(),
+            State::Skipped => "已跳过".into(),
         }
     }
 }
@@ -592,9 +595,8 @@ impl Workbench {
             return;
         }
         self.batch_ids = jobs.iter().map(|j| j.0).collect();
-        self.batch_ids.extend(skipped.iter().map(|(id, _)| *id));
         for j in &mut self.jobs {
-            if self.batch_ids.contains(&j.id) {
+            if self.batch_ids.contains(&j.id) || skipped.iter().any(|(id, _)| *id == j.id) {
                 j.state = State::Waiting;
                 j.progress = 0.;
                 j.error.clear();
@@ -603,8 +605,8 @@ impl Workbench {
                 j.output_size = 0;
             }
             if let Some((_, reason)) = skipped.iter().find(|(id, _)| *id == j.id) {
-                j.state = State::Failed;
-                j.error = format!("已跳过：{reason}");
+                j.state = State::Skipped;
+                j.error = (*reason).into();
             }
         }
         let parallel = settings.parallel as usize;
@@ -761,6 +763,14 @@ impl Workbench {
     /// Elapsed time, and how much smaller or larger the files became.
     fn batch_summary(&self) -> String {
         let mut text = String::new();
+        let skipped = self
+            .jobs
+            .iter()
+            .filter(|j| j.state == State::Skipped)
+            .count();
+        if skipped > 0 {
+            text.push_str(&format!("，跳过 {skipped}"));
+        }
         if let Some(start) = self.batch_start {
             text.push_str(&format!(" · 用时 {}", span(start.elapsed().as_secs())));
         }
@@ -823,21 +833,16 @@ impl Workbench {
         }
     }
     fn progress(&self) -> f32 {
-        if self.batch_ids.is_empty() {
-            return 0.;
-        }
-        self.jobs
-            .iter()
-            .filter(|j| self.batch_ids.contains(&j.id))
-            .map(|j| {
-                if matches!(j.state, State::Done | State::Failed | State::Cancelled) {
-                    1.
-                } else {
-                    j.progress
-                }
-            })
-            .sum::<f32>()
-            / self.batch_ids.len() as f32
+        weighted_progress(
+            self.jobs
+                .iter()
+                .filter(|j| self.batch_ids.contains(&j.id))
+                .map(|j| {
+                    let finished =
+                        matches!(j.state, State::Done | State::Failed | State::Cancelled);
+                    (j.info.duration, if finished { 1. } else { j.progress })
+                }),
+        )
     }
     fn remaining(&self) -> Option<u64> {
         let elapsed = self.batch_start?.elapsed().as_secs_f32();
@@ -848,6 +853,9 @@ impl Workbench {
         let Some(j) = selected else {
             return "选中一个文件，就能看到会用多少码率。".into();
         };
+        if !j.info.video {
+            return "选中一个视频，就能看到会用多少码率。".into();
+        }
         let result = self.read_settings(cx).and_then(|s| {
             let length = s.end.unwrap_or(j.info.duration).min(j.info.duration) - s.start;
             let tracks = if s.all_audio_streams {
@@ -855,7 +863,7 @@ impl Workbench {
             } else {
                 usize::from(j.info.audio)
             };
-            s.with_size_budget(length / s.speed, tracks)
+            s.with_size_budget(length / s.speed, tracks, j.info.sensible_bitrate(&s))
         });
         match result {
             Ok(s) => format!("选中的文件会以约 {} kb/s 的视频码率压缩。", s.video_bitrate),
@@ -1245,9 +1253,10 @@ impl Workbench {
                                 div()
                                     .flex_shrink_0()
                                     .text_color(rgb(status_color))
-                                    .when(j.state != State::Waiting, |s| {
-                                        s.font_weight(FontWeight::MEDIUM)
-                                    })
+                                    .when(
+                                        !matches!(j.state, State::Waiting | State::Skipped),
+                                        |s| s.font_weight(FontWeight::MEDIUM),
+                                    )
                                     .child(j.status()),
                             ),
                     )
@@ -1834,12 +1843,15 @@ impl Workbench {
                         ]),
                     ));
                     let mut sizes = div().flex().flex_wrap().gap(px(6.));
+                    let portrait = selected.is_some_and(|j| j.info.height > j.info.width);
                     for (w, h, label) in [
                         ("", "", "源尺寸"),
                         ("1920", "1080", "1080p"),
                         ("1280", "720", "720p"),
                         ("3840", "2160", "4K"),
                     ] {
+                        // Phone clips stay upright instead of getting wide black bars.
+                        let (w, h) = if portrait { (h, w) } else { (w, h) };
                         sizes = sizes.child(
                             chip(format!("size-{label}"), label, false, busy).on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -2658,7 +2670,8 @@ impl Workbench {
                     )),
             );
         }
-        if let Some(j) = selected.filter(|j| j.state == State::Failed) {
+        if let Some(j) = selected.filter(|j| matches!(j.state, State::Failed | State::Skipped)) {
+            let skipped = j.state == State::Skipped;
             let error = j.error.clone();
             header = header.child(
                 div()
@@ -2668,16 +2681,20 @@ impl Workbench {
                     .px(px(14.))
                     .py(px(10.))
                     .rounded(px(8.))
-                    .bg(rgb(ERR_SOFT))
+                    .bg(rgb(if skipped { SUBTLE } else { ERR_SOFT }))
                     .text_size(px(11.))
-                    .text_color(rgb(ERR))
+                    .text_color(rgb(if skipped { TEXT_2 } else { ERR }))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .mb(px(4.))
                             .flex()
                             .justify_between()
-                            .child("这个任务处理失败")
+                            .child(if skipped {
+                                "这个文件被跳过了"
+                            } else {
+                                "这个任务处理失败"
+                            })
                             .child(
                                 div()
                                     .id("copy-error")
@@ -3192,6 +3209,21 @@ fn span(seconds: u64) -> String {
         _ => format!("{} 小时 {} 分", seconds / 3600, seconds / 60 % 60),
     }
 }
+/// Overall progress of (duration, progress) pairs. A long file counts for more than a short one,
+/// otherwise a few clips would push the bar to 80% before the film has started.
+fn weighted_progress(files: impl Iterator<Item = (f64, f32)>) -> f32 {
+    let (mut done, mut total) = (0., 0.);
+    for (duration, progress) in files {
+        let weight = duration.max(1.);
+        done += weight * progress as f64;
+        total += weight;
+    }
+    if total > 0. {
+        (done / total) as f32
+    } else {
+        0.
+    }
+}
 /// Seconds left at the average speed so far; nothing until there is enough to go by.
 fn remaining(elapsed: f32, progress: f32) -> Option<u64> {
     (elapsed >= 2. && (0.02..1.).contains(&progress))
@@ -3495,6 +3527,9 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn remaining_time_needs_a_little_history() {
+        let files = [(1., 1.), (1., 1.), (98., 0.)];
+        assert!((weighted_progress(files.into_iter()) - 0.02).abs() < 1e-6);
+        assert_eq!(weighted_progress(std::iter::empty()), 0.);
         assert_eq!(remaining(1., 0.5), None);
         assert_eq!(remaining(10., 0.01), None);
         assert_eq!(remaining(10., 1.), None);

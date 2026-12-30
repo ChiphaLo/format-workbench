@@ -68,6 +68,18 @@ fn describe_track(s: &serde_json::Value) -> String {
     }
     parts.join(" · ")
 }
+impl MediaInfo {
+    /// Bitrate (kb/s) above which re-encoding this file only wastes space: that of the source,
+    /// doubled when it uses a clearly more efficient codec than the output.
+    pub fn sensible_bitrate(&self, s: &Settings) -> f64 {
+        if self.duration <= 0. || self.size == 0 {
+            return f64::INFINITY;
+        }
+        let efficient = |c: &str| ["hevc", "265", "av1", "vp9"].iter().any(|v| c.contains(v));
+        let doubled = efficient(&self.video_codec) && !efficient(s.effective_video_codec());
+        self.size as f64 * 8e-3 / self.duration * if doubled { 2. } else { 1. }
+    }
+}
 fn has_alpha(pix_fmt: &str) -> bool {
     [
         "rgba", "bgra", "argb", "abgr", "yuva", "gbrap", "ya8", "ya16", "pal8",

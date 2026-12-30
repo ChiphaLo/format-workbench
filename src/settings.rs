@@ -314,7 +314,13 @@ impl Settings {
     }
     /// Turns the `size` mode into the average bitrate that fits `target_size` for this duration.
     /// Other modes are returned unchanged.
-    pub fn with_size_budget(&self, duration: f64, audio_tracks: usize) -> Result<Settings> {
+    /// `sensible` caps it so that a file already below the target does not grow.
+    pub fn with_size_budget(
+        &self,
+        duration: f64,
+        audio_tracks: usize,
+        sensible: f64,
+    ) -> Result<Settings> {
         let mut s = self.clone();
         if s.video_rate_mode != "size" || !s.video() {
             return Ok(s);
@@ -342,7 +348,7 @@ impl Settings {
                 ((40. + audio) * duration / 8000. / 0.97 * 10.).ceil() / 10.
             );
         }
-        s.video_bitrate = video.min(200_000.) as u32;
+        s.video_bitrate = video.min(sensible).clamp(40., 200_000.) as u32;
         s.video_rate_mode = "abr".into();
         s.maxrate = None;
         s.buffer_size = None;
@@ -912,14 +918,20 @@ mod tests {
         };
         assert!(s.validate().is_ok());
         // 10 MB over 100 s = 800 kb/s, minus 3% and 192 kb/s of audio.
-        let fitted = s.with_size_budget(100., 1).unwrap();
+        let fit = |d, tracks| s.with_size_budget(d, tracks, f64::INFINITY);
+        let fitted = fit(100., 1).unwrap();
         assert_eq!(fitted.video_bitrate, 584);
         assert!(fitted.two_pass && fitted.video_rate_mode == "abr");
         assert!(fitted.validate().is_ok());
-        assert_eq!(s.with_size_budget(100., 0).unwrap().video_bitrate, 776);
-        let e = s.with_size_budget(3600., 1).unwrap_err().to_string();
+        assert_eq!(fit(100., 0).unwrap().video_bitrate, 776);
+        // A 300 kb/s source is not blown up to fill 10 MB.
+        assert_eq!(
+            s.with_size_budget(100., 1, 300.).unwrap().video_bitrate,
+            300
+        );
+        let e = fit(3600., 1).unwrap_err().to_string();
         assert!(e.contains("至少约 107.7 MB"), "{e}");
-        assert!(s.with_size_budget(0., 1).is_err());
+        assert!(fit(0., 1).is_err());
         let copy = Settings {
             audio_codec: "copy".into(),
             ..s.clone()
@@ -930,10 +942,13 @@ mod tests {
             video_codec: "h264_nvenc".into(),
             ..s
         };
-        assert!(!nvenc.with_size_budget(100., 1).unwrap().two_pass);
+        assert!(!nvenc.with_size_budget(100., 1, 9e9).unwrap().two_pass);
         let quality = Settings::default();
         assert_eq!(
-            quality.with_size_budget(0., 1).unwrap().video_rate_mode,
+            quality
+                .with_size_budget(0., 1, 9e9)
+                .unwrap()
+                .video_rate_mode,
             "crf"
         );
     }
