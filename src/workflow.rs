@@ -165,6 +165,17 @@ fn check(tools: &Tools, s: &Settings, info: &MediaInfo) -> Result<()> {
     if !s.audio() && !info.video {
         bail!("源文件不包含视频或图像");
     }
+    if (s.audio() || s.video() && !s.disable_audio)
+        && info.audio
+        && !s.all_audio_streams
+        && s.audio_stream as usize >= info.audio_streams
+    {
+        bail!(
+            "源文件只有 {} 条音轨，没有第 {} 条",
+            info.audio_streams,
+            s.audio_stream + 1
+        );
+    }
     if info.duration > 0. && s.start >= info.duration {
         bail!("开始时间超出媒体时长");
     }

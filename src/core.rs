@@ -47,6 +47,26 @@ pub struct MediaInfo {
     pub alpha: bool,
     /// Codec name of every embedded subtitle stream, in stream order.
     pub subtitles: Vec<String>,
+    /// One short description per audio stream, e.g. `jpn · aac · 6 声道`.
+    pub audio_tracks: Vec<String>,
+    /// Position of the embedded cover picture among the video streams.
+    pub cover: Option<usize>,
+}
+fn describe_track(s: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    for key in ["language", "title"] {
+        if let Some(v) = s["tags"][key]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "und")
+        {
+            parts.push(v.chars().take(24).collect());
+        }
+    }
+    parts.push(s["codec_name"].as_str().unwrap_or("?").to_string());
+    if let Some(channels) = s["channels"].as_u64() {
+        parts.push(format!("{channels} 声道"));
+    }
+    parts.join(" · ")
 }
 fn has_alpha(pix_fmt: &str) -> bool {
     [
@@ -109,7 +129,14 @@ impl Tools {
                 .unwrap_or(0.),
             ..Default::default()
         };
+        let mut pictures = 0;
         for s in v["streams"].as_array().into_iter().flatten() {
+            if s["codec_type"] == "video" {
+                if s["disposition"]["attached_pic"].as_u64() == Some(1) && info.cover.is_none() {
+                    info.cover = Some(pictures);
+                }
+                pictures += 1;
+            }
             match s["codec_type"].as_str() {
                 Some("video")
                     if !info.video && s["disposition"]["attached_pic"].as_u64() != Some(1) =>
@@ -132,6 +159,7 @@ impl Tools {
                 Some("audio") => {
                     info.audio = true;
                     info.audio_streams += 1;
+                    info.audio_tracks.push(describe_track(s));
                     if info.audio_codec.is_empty() {
                         info.audio_codec = s["codec_name"].as_str().unwrap_or("").into();
                         info.sample_rate = s["sample_rate"]

@@ -150,7 +150,13 @@ pub fn build(
         } else {
             None
         },
-        audio: (0..audio).map(|i| format!("0:a:{i}")).collect(),
+        audio: if s.all_audio_streams {
+            (0..audio).map(|i| format!("0:a:{i}")).collect()
+        } else {
+            (0..audio)
+                .map(|_| format!("0:a:{}", s.audio_stream))
+                .collect()
+        },
         duration,
         count: 1,
         trim: false,
@@ -560,6 +566,10 @@ fn video_codec(
             }
         }
     }
+    if (c == "libx265" || c.starts_with("hevc_")) && ["mp4", "mov"].contains(&s.format.as_str()) {
+        // Apple players only open HEVC in MP4/MOV under this tag.
+        pair(a, "-tag:v", "hvc1");
+    }
     if s.preset != "auto" {
         pair(a, "-preset", &s.preset);
     } else if c == "libx264" || c == "libx265" {
@@ -763,37 +773,48 @@ fn finish(
             }
         }
     }
-    let mut subtitle_codec = match s.format.as_str() {
-        "mp4" | "mov" => "mov_text",
-        "webm" => "webvtt",
-        _ => "copy",
-    };
+    let mut subtitle_codecs = Vec::<&str>::new();
     if !first && s.subtitle_mode == "copy" {
-        let embedded = source
-            .info
-            .as_ref()
-            .filter(|_| s.subtitle_path.as_os_str().is_empty())
-            .and_then(|i| i.subtitles.get(s.subtitle_stream as usize));
-        if let Some(codec) = embedded {
-            if s.format != "mkv" && bitmap_subtitle(codec) {
-                bail!(
-                    "内嵌字幕是图形字幕（{codec}），不能封装进 {}；请输出 MKV",
-                    s.format.to_uppercase()
-                );
+        let default_codec = match s.format.as_str() {
+            "mp4" | "mov" => "mov_text",
+            "webm" => "webvtt",
+            _ => "copy",
+        };
+        if s.subtitle_path.as_os_str().is_empty() {
+            let known = source.info.as_ref().map(|i| i.subtitles.as_slice());
+            let streams = if s.all_subtitles {
+                0..known.map_or(1, |k| k.len() as u32)
+            } else {
+                s.subtitle_stream..s.subtitle_stream + 1
+            };
+            for n in streams {
+                let codec = known
+                    .and_then(|k| k.get(n as usize))
+                    .map_or("", String::as_str);
+                if s.format != "mkv" && bitmap_subtitle(codec) {
+                    bail!(
+                        "内嵌字幕 {n} 是图形字幕（{codec}），不能封装进 {}；请输出 MKV",
+                        s.format.to_uppercase()
+                    );
+                }
+                maps.push(format!("0:s:{n}?"));
+                // Matroska has no MP4 timed text.
+                subtitle_codecs.push(if s.format == "mkv" && codec == "mov_text" {
+                    "srt"
+                } else {
+                    default_codec
+                });
             }
-            if s.format == "mkv" && codec == "mov_text" {
-                subtitle_codec = "srt"; // Matroska has no MP4 timed text.
-            }
-        }
-        if !s.subtitle_path.as_os_str().is_empty() {
+        } else {
+            let mut codec = default_codec;
             if s.start > 0. {
                 pair(&mut source.args, "-ss", number(s.start));
             }
             if needs_charenc(s) {
                 pair(&mut source.args, "-sub_charenc", &s.subtitle_encoding);
                 // Matroska must store the converted text, not the original bytes.
-                if subtitle_codec == "copy" {
-                    subtitle_codec = if s.subtitle_path.extension().is_some_and(|e| {
+                if codec == "copy" {
+                    codec = if s.subtitle_path.extension().is_some_and(|e| {
                         e.eq_ignore_ascii_case("ass") || e.eq_ignore_ascii_case("ssa")
                     }) {
                         "ass"
@@ -804,9 +825,17 @@ fn finish(
             }
             input(&mut source.args, &s.subtitle_path);
             maps.push(format!("{}:s:0", source.count));
-        } else {
-            maps.push(format!("0:s:{}?", s.subtitle_stream));
+            subtitle_codecs.push(codec);
         }
+    }
+    let cover = source
+        .info
+        .as_ref()
+        .filter(|_| !source.trim && s.keep_metadata)
+        .filter(|_| ["mp3", "m4a", "flac"].contains(&s.format.as_str()))
+        .and_then(|i| i.cover);
+    if let Some(n) = cover {
+        maps.push(format!("0:v:{n}"));
     }
     if !source.graph.is_empty() {
         pair(&mut source.args, "-filter_complex_threads", 1);
@@ -853,6 +882,10 @@ fn finish(
             }
         }
     }
+    if cover.is_some() {
+        pair(&mut source.args, "-c:v", "copy");
+        pair(&mut source.args, "-disposition:v:0", "attached_pic");
+    }
     if needs_audio && !source.audio.is_empty() {
         audio_codec(&mut source.args, s);
     } else {
@@ -860,7 +893,9 @@ fn finish(
     }
     if !first {
         if s.subtitle_mode == "copy" {
-            pair(&mut source.args, "-c:s", subtitle_codec);
+            for (i, codec) in subtitle_codecs.iter().enumerate() {
+                pair(&mut source.args, &format!("-c:s:{i}"), codec);
+            }
         } else {
             source.args.push("-sn".into());
         }
@@ -1237,6 +1272,27 @@ mod tests {
         }
     }
     #[test]
+    fn audio_track_choice_and_cover_art() {
+        let mut info = picture(320, 180);
+        info.audio_streams = 3;
+        let mut s = Settings {
+            audio_stream: 2,
+            ..Default::default()
+        };
+        assert!(joined(&s, &info).contains("[0:a:2]"));
+        s.all_audio_streams = true;
+        assert!(joined(&s, &info).contains("[0:a:0]"));
+        info.cover = Some(0);
+        let cover = "-map 0:v:0 -c:v copy -disposition:v:0 attached_pic";
+        for (format, kept) in [("mp3", true), ("m4a", true), ("flac", true), ("wav", false)] {
+            let mut s = Settings::default();
+            s.set_format(format);
+            assert_eq!(joined(&s, &info).contains(cover), kept, "{format}");
+            s.keep_metadata = false;
+            assert!(!joined(&s, &info).contains(cover), "{format}");
+        }
+    }
+    #[test]
     fn embedded_subtitles_use_a_codec_the_container_supports() {
         let s = |format: &str| Settings {
             format: format.into(),
@@ -1245,12 +1301,20 @@ mod tests {
         };
         let mut info = picture(320, 180);
         info.subtitles = vec!["mov_text".into()];
-        assert!(joined(&s("mkv"), &info).contains("-c:s srt"));
+        assert!(joined(&s("mkv"), &info).contains("-c:s:0 srt"));
         info.subtitles = vec!["ass".into()];
-        assert!(joined(&s("mkv"), &info).contains("-c:s copy"));
-        assert!(joined(&s("mp4"), &info).contains("-c:s mov_text"));
+        assert!(joined(&s("mkv"), &info).contains("-c:s:0 copy"));
+        assert!(joined(&s("mp4"), &info).contains("-c:s:0 mov_text"));
+        let all = Settings {
+            all_subtitles: true,
+            ..s("mkv")
+        };
+        info.subtitles = vec!["ass".into(), "mov_text".into()];
+        let args = joined(&all, &info);
+        assert!(args.contains("-map 0:s:0? -map 0:s:1?"), "{args}");
+        assert!(args.contains("-c:s:0 copy -c:s:1 srt"), "{args}");
         info.subtitles = vec!["hdmv_pgs_subtitle".into()];
-        assert!(joined(&s("mkv"), &info).contains("-c:s copy"));
+        assert!(joined(&s("mkv"), &info).contains("-c:s:0 copy"));
         let e = build(
             Path::new("in"),
             Path::new("out"),

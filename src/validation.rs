@@ -228,6 +228,78 @@ fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
     s.subtitle_mode = "copy".into();
     let info = tools.probe(&one(&titled, s)?)?;
     ensure!(info.subtitles == ["subrip"], "MP4 subtitle to MKV {info:?}");
+    let tracks = dir.join("two languages, two subtitles.mkv");
+    let tone = "sine=frequency=300:duration=2,aformat=channel_layouts=stereo";
+    let args = [
+        "-i",
+        &source_arg,
+        "-f",
+        "lavfi",
+        "-i",
+        tone,
+        "-i",
+        &sub_arg,
+        "-map",
+        "0:v",
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-map",
+        "2",
+        "-map",
+        "2",
+        "-c:v",
+        "copy",
+        "-metadata:s:a:1",
+        "language=jpn",
+    ];
+    generate(tools, &args, &tracks)?;
+    ensure!(
+        tools.probe(&tracks)?.audio_tracks[1].starts_with("jpn · "),
+        "track description"
+    );
+    let mut s = with("tracks", "mkv");
+    s.audio_stream = 1;
+    s.subtitle_mode = "copy".into();
+    s.all_subtitles = true;
+    let info = tools.probe(&one(&tracks, s)?)?;
+    ensure!(
+        info.channels == 2 && info.audio_streams == 1 && info.subtitles.len() == 2,
+        "chosen track {info:?}"
+    );
+    println!("PASS choose second audio track, keep all subtitle tracks");
+
+    let art = dir.join("cover.jpg");
+    let args = "-f lavfi -i testsrc=size=200x200 -frames:v 1 -update 1";
+    generate(tools, &args.split(' ').collect::<Vec<_>>(), &art)?;
+    let song = dir.join("song.m4a");
+    let art_arg = art.to_string_lossy().to_string();
+    let args = [
+        "-i",
+        &source_arg,
+        "-i",
+        &art_arg,
+        "-map",
+        "0:a",
+        "-map",
+        "1",
+        "-c",
+        "copy",
+        "-disposition:v",
+        "attached_pic",
+    ];
+    generate(tools, &args, &song)?;
+    for format in ["mp3", "m4a", "flac"] {
+        let mut s = with("cover", format);
+        s.start = 0.5;
+        let info = tools.probe(&one(&song, s)?)?;
+        ensure!(
+            info.cover.is_some() && (1.3..=1.7).contains(&info.duration),
+            "{format} cover {info:?}"
+        );
+    }
+    println!("PASS cover art kept in MP3/M4A/FLAC, also when trimmed");
     println!("PASS UTF-8/UTF-16/GBK subtitles detected, MP4 subtitle track to MKV");
     Ok(())
 }
