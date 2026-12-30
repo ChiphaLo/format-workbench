@@ -517,24 +517,7 @@ impl Settings {
                     bail!("YUV420 视频宽高必须为偶数；不会悄悄修改自定义尺寸");
                 }
                 if self.preset != "auto" {
-                    let cpu = [
-                        "ultrafast",
-                        "superfast",
-                        "veryfast",
-                        "faster",
-                        "fast",
-                        "medium",
-                        "slow",
-                        "slower",
-                        "veryslow",
-                        "placebo",
-                    ];
-                    if !((c == "libx264" || c == "libx265") && cpu.contains(&self.preset.as_str())
-                        || c.ends_with("_nvenc")
-                            && ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
-                                .contains(&self.preset.as_str())
-                        || c == "libsvtav1" && self.preset.parse::<u8>().is_ok_and(|v| v <= 13))
-                    {
+                    if !preset_compatible(c, &self.preset) {
                         bail!(
                             "预设 {} 不适用于 {c}；请使用 auto 或相应编码器预设",
                             self.preset
@@ -652,6 +635,24 @@ impl Settings {
         }
         Ok(())
     }
+}
+pub fn preset_compatible(c: &str, preset: &str) -> bool {
+    const CPU: &[&str] = &[
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    ];
+    preset == "auto"
+        || (c == "libx264" || c == "libx265") && CPU.contains(&preset)
+        || c.ends_with("_nvenc") && ["p1", "p2", "p3", "p4", "p5", "p6", "p7"].contains(&preset)
+        || c == "libsvtav1" && preset.parse::<u8>().is_ok_and(|v| v <= 13)
 }
 pub fn two_pass_codec(c: &str) -> bool {
     [

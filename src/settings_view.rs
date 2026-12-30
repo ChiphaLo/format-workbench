@@ -31,6 +31,7 @@ pub fn setting_fields(s: &Settings) -> Vec<(&'static str, String, &'static str)>
             "crf / abr / cbr",
         ),
         ("video_bitrate", s.video_bitrate.to_string(), "kb/s"),
+        ("target_size", s.target_size.to_string(), "MB"),
         ("crf", s.crf.to_string(), "CRF / CQ 0–51"),
         (
             "maxrate",
@@ -141,6 +142,7 @@ pub fn setting_fields(s: &Settings) -> Vec<(&'static str, String, &'static str)>
             s.output_dir.to_string_lossy().into_owned(),
             "输出文件夹",
         ),
+        ("name_suffix", s.name_suffix.clone(), "留空则用原文件名"),
         ("preset_name", String::new(), "预设名称"),
         ("split_value", "60".into(), "分割秒数或份数"),
     ]

@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 // Original neutral palette: black, white and greys; selection is solid black.
 const BG: u32 = 0xf5f5f5;
@@ -49,6 +49,7 @@ struct Job {
     progress: f32,
     output: Option<PathBuf>,
     output_count: usize,
+    output_size: u64,
     error: String,
     settings: Option<Settings>,
 }
@@ -68,7 +69,7 @@ impl Job {
                 if self.output_count > 1 {
                     format!("完成 · {} 个输出", self.output_count)
                 } else {
-                    "已完成".into()
+                    format!("完成 · {}", bytes(self.output_size))
                 }
             }
             State::Failed => "处理失败".into(),
@@ -116,6 +117,9 @@ pub struct Workbench {
     /// that "已添加 N 个文件" cannot hide it.
     settings_warning: Option<String>,
     batch_ids: Vec<usize>,
+    batch_start: Option<Instant>,
+    /// Preset waiting for a second click on "删除预设".
+    preset_to_delete: Option<String>,
 }
 impl Drop for Workbench {
     fn drop(&mut self) {
@@ -134,7 +138,7 @@ impl Workbench {
             subscriptions.push(cx.observe(&entity, |_, _, cx| cx.notify()));
             fields.insert(key, entity);
         }
-        let tools = Tools::discover();
+        let tools = discover_tools();
         let mut this = Self {
             jobs: Vec::new(),
             next_id: 0,
@@ -158,28 +162,15 @@ impl Workbench {
             poll: None,
             settings_warning: None,
             batch_ids: Vec::new(),
+            batch_start: None,
+            preset_to_delete: None,
         };
         let paths = std::env::args_os()
             .skip(1)
             .filter(|p| !p.to_string_lossy().starts_with("--"))
             .map(PathBuf::from)
             .collect::<Vec<_>>();
-        if let Some(tools) = this.tools.clone() {
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { tools.encoders() })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(encoders) => this.available_encoders = Some(encoders),
-                        Err(e) => this.fail(e.to_string()),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        this.query_encoders(cx);
         if paths.is_empty() {
             if let Some(warning) = settings_warning {
                 this.fail(warning);
@@ -190,6 +181,74 @@ impl Workbench {
         }
         this
     }
+    fn query_encoders(&mut self, cx: &mut Context<Self>) {
+        let Some(tools) = self.tools.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { tools.encoders() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(encoders) => this.available_encoders = Some(encoders),
+                    Err(e) => this.fail(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Use newly found tools and read the files that were queued without them.
+    fn use_tools(&mut self, tools: Tools, cx: &mut Context<Self>) {
+        self.info(format!("已找到 FFmpeg：{}", tools.ffmpeg.display()));
+        self.tools = Some(tools);
+        self.query_encoders(cx);
+        let paths = self.jobs.drain(..).map(|j| j.path).collect::<Vec<_>>();
+        self.selected = None;
+        if !paths.is_empty() {
+            self.import(paths, cx);
+        }
+        cx.notify();
+    }
+    fn locate_tools(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.importing {
+            return;
+        }
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 FFmpeg 所在文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(folder) = paths.first().cloned() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match Tools::in_folder(&folder) {
+                    Some(tools) => {
+                        let saved = tools_folder_path();
+                        let result =
+                            std::fs::create_dir_all(saved.parent().unwrap()).and_then(|_| {
+                                std::fs::write(&saved, folder.to_string_lossy().as_bytes())
+                            });
+                        this.use_tools(tools, cx);
+                        if let Err(e) = result {
+                            this.fail(format!("已找到 FFmpeg，但没能记住位置：{e}"));
+                        }
+                    }
+                    None => this.fail("这个文件夹里没有同时找到 ffmpeg 和 ffprobe"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn info(&mut self, text: impl Into<String>) {
         self.message = text.into();
         self.message_error = false;
@@ -198,8 +257,9 @@ impl Workbench {
         self.message = text.into();
         self.message_error = true;
     }
+    /// Files can be added at any time; those added during a conversion wait for the next one.
     fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.running || self.importing {
+        if self.importing {
             return;
         }
         self.importing = true;
@@ -241,6 +301,7 @@ impl Workbench {
                         progress: 0.,
                         output: None,
                         output_count: 0,
+                        output_size: 0,
                         error: String::new(),
                         settings: None,
                     });
@@ -253,7 +314,11 @@ impl Workbench {
                 if count == 0 {
                     this.fail("没有新的可支持媒体文件");
                 } else {
-                    this.info(format!("已添加 {count} 个文件"));
+                    this.info(if this.running {
+                        format!("已添加 {count} 个文件，等这一轮完成后再开始")
+                    } else {
+                        format!("已添加 {count} 个文件")
+                    });
                     this.ensure_usable_format(cx);
                 }
                 if let Some(warning) = this.settings_warning.take() {
@@ -265,7 +330,7 @@ impl Workbench {
         .detach();
     }
     fn pick(&mut self, folder: bool, output: bool, cx: &mut Context<Self>) {
-        if self.running || self.importing {
+        if self.importing || output && self.running {
             return;
         }
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -380,7 +445,9 @@ impl Workbench {
         s.video_codec = get("video_codec").trim().to_lowercase();
         s.video_rate_mode = get("video_rate_mode").trim().to_lowercase();
         let encode_video = s.video() && s.effective_video_codec() != "copy";
-        if encode_video && s.video_rate_mode != "crf" {
+        if encode_video && s.video_rate_mode == "size" {
+            s.target_size = parse_f64("target_size", "目标大小")?;
+        } else if encode_video && s.video_rate_mode != "crf" {
             s.video_bitrate = parse_u32("video_bitrate", "视频码率")?;
         }
         // CRF is irrelevant in ABR/CBR mode; a blank or stale CRF field must not block bitrate jobs.
@@ -392,7 +459,7 @@ impl Workbench {
         if encode_video && ["abr", "bitrate"].contains(&s.video_rate_mode.as_str()) {
             s.maxrate = optional_u32("maxrate", "最大码率")?;
         }
-        if encode_video && s.video_rate_mode != "crf" {
+        if encode_video && ["abr", "bitrate", "cbr"].contains(&s.video_rate_mode.as_str()) {
             s.buffer_size = optional_u32("buffer_size", "码率缓冲区")?;
         }
         s.frame_rate = optional_f64("frame_rate", "帧率")?;
@@ -441,6 +508,10 @@ impl Workbench {
         s.metadata_author = get("metadata_author");
         s.metadata_comment = get("metadata_comment");
         s.output_dir = PathBuf::from(get("output"));
+        s.name_suffix = get("name_suffix")
+            .trim()
+            .trim_start_matches('_')
+            .to_string();
         s.validate()?;
         Ok(s)
     }
@@ -529,6 +600,7 @@ impl Workbench {
                 j.error.clear();
                 j.output = None;
                 j.output_count = 0;
+                j.output_size = 0;
             }
             if let Some((_, reason)) = skipped.iter().find(|(id, _)| *id == j.id) {
                 j.state = State::Failed;
@@ -541,6 +613,7 @@ impl Workbench {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         self.running = true;
+        self.batch_start = Some(Instant::now());
         self.info("正在转换…");
         std::thread::spawn(move || {
             crate::workflow::run(tools, jobs, operation, parallel, cancel, tx)
@@ -609,7 +682,11 @@ impl Workbench {
                             .iter()
                             .filter(|j| self.batch_ids.contains(&j.id) && j.state == State::Done)
                             .count();
-                        let text = format!("本次转换完成：成功 {done} / {}", self.batch_ids.len());
+                        let text = format!(
+                            "本次转换完成：成功 {done} / {}{}",
+                            self.batch_ids.len(),
+                            self.batch_summary()
+                        );
                         if done < self.batch_ids.len() {
                             self.fail(text);
                         } else {
@@ -632,6 +709,7 @@ impl Workbench {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                         j.progress = 1.;
                         j.state = State::Done;
+                        j.output_size = std::fs::metadata(&p).map_or(0, |m| m.len());
                         j.output = Some(p);
                         j.output_count = 1;
                     }
@@ -640,6 +718,11 @@ impl Workbench {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                         j.progress = 1.;
                         j.state = State::Done;
+                        j.output_size = paths
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .sum();
                         j.output = paths.first().cloned();
                         j.output_count = paths.len();
                     }
@@ -675,13 +758,52 @@ impl Workbench {
         self.info("");
         cx.notify();
     }
-    fn open_output(&mut self, cx: &mut Context<Self>) {
-        let p = self
+    /// Elapsed time, and how much smaller or larger the files became.
+    fn batch_summary(&self) -> String {
+        let mut text = String::new();
+        if let Some(start) = self.batch_start {
+            text.push_str(&format!(" · 用时 {}", span(start.elapsed().as_secs())));
+        }
+        let done = self
             .jobs
             .iter()
-            .find(|j| Some(j.id) == self.selected)
-            .and_then(|j| j.output.as_ref())
+            .filter(|j| self.batch_ids.contains(&j.id) && j.state == State::Done);
+        let (before, after) = done.fold((0, 0), |(a, b), j| (a + j.info.size, b + j.output_size));
+        if self.operation == 0 && before > 0 && after > 0 {
+            text.push_str(&format!(" · {} → {}", bytes(before), bytes(after)));
+        }
+        let waiting = self
+            .jobs
+            .iter()
+            .filter(|j| j.state == State::Waiting && !self.batch_ids.contains(&j.id))
+            .count();
+        if waiting > 0 {
+            text.push_str(&format!(" · 另有 {waiting} 个新文件待转换"));
+        }
+        text
+    }
+    fn remove_finished(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.importing {
+            return;
+        }
+        self.jobs.retain(|j| j.state != State::Done);
+        if !self.jobs.iter().any(|j| Some(j.id) == self.selected) {
+            self.selected = self.jobs.first().map(|j| j.id);
+        }
+        self.info("");
+        cx.notify();
+    }
+    fn open_output(&mut self, cx: &mut Context<Self>) {
+        let selected = self.jobs.iter().find(|j| Some(j.id) == self.selected);
+        let p = selected
+            .and_then(|j| {
+                j.output
+                    .as_ref()
+                    .or(self.settings.output_beside.then_some(&j.path))
+            })
             .and_then(|p| p.parent())
+            .map(|p| crate::workflow::plain_path(&p.to_string_lossy()))
+            .as_deref()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(self.fields["output"].read(cx).content.as_str()));
         if !p.is_dir() {
@@ -716,6 +838,29 @@ impl Workbench {
             })
             .sum::<f32>()
             / self.batch_ids.len() as f32
+    }
+    fn remaining(&self) -> Option<u64> {
+        let elapsed = self.batch_start?.elapsed().as_secs_f32();
+        self.running.then(|| remaining(elapsed, self.progress()))?
+    }
+    /// What the target-size mode means for the selected file.
+    fn size_estimate(&self, selected: Option<&Job>, cx: &App) -> String {
+        let Some(j) = selected else {
+            return "选中一个文件，就能看到会用多少码率。".into();
+        };
+        let result = self.read_settings(cx).and_then(|s| {
+            let length = s.end.unwrap_or(j.info.duration).min(j.info.duration) - s.start;
+            let tracks = if s.all_audio_streams {
+                j.info.audio_streams
+            } else {
+                usize::from(j.info.audio)
+            };
+            s.with_size_budget(length / s.speed, tracks)
+        });
+        match result {
+            Ok(s) => format!("选中的文件会以约 {} kb/s 的视频码率压缩。", s.video_bitrate),
+            Err(e) => e.to_string(),
+        }
     }
     fn read_operation(&self, cx: &App) -> anyhow::Result<crate::workflow::Operation> {
         use crate::workflow::Operation as Op;
@@ -780,6 +925,7 @@ impl Workbench {
                 progress: 0.,
                 output: None,
                 output_count: 0,
+                output_size: 0,
                 error: String::new(),
                 settings: j.settings.clone(),
             };
@@ -806,8 +952,12 @@ impl Workbench {
                 std::fs::write(path, serde_json::to_vec_pretty(&s)?)?;
                 self.presets = preset_names();
             } else {
-                let s: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
+                let mut s: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
                 s.validate()?;
+                // Where files go belongs to this computer and moment, not to a preset.
+                s.output_dir = PathBuf::from(self.fields["output"].read(cx).content.as_str());
+                s.output_beside = self.settings.output_beside;
+                s.parallel = self.settings.parallel;
                 self.sync_settings(s, cx);
             }
             Ok(())
@@ -818,6 +968,34 @@ impl Workbench {
                 if save { "保存" } else { "载入" }
             )),
             Err(e) => self.fail(e.to_string()),
+        }
+        cx.notify();
+    }
+    fn delete_preset(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let name = self.fields["preset_name"]
+            .read(cx)
+            .content
+            .trim()
+            .to_string();
+        if !self.presets.contains(&name) {
+            self.preset_to_delete = None;
+            self.fail("先点一个已有预设，再删除");
+        } else if self.preset_to_delete.as_ref() != Some(&name) {
+            self.info(format!("再点一次「删除预设」，就会删掉「{name}」"));
+            self.preset_to_delete = Some(name);
+        } else {
+            self.preset_to_delete = None;
+            match preset_path(&name).and_then(|p| Ok(std::fs::remove_file(p)?)) {
+                Ok(()) => {
+                    self.presets = preset_names();
+                    self.fields["preset_name"].update(cx, |e, cx| e.set(String::new(), cx));
+                    self.info(format!("预设「{name}」已删除"));
+                }
+                Err(e) => self.fail(format!("删除预设失败：{e}")),
+            }
         }
         cx.notify();
     }
@@ -904,13 +1082,15 @@ impl Workbench {
                     .tooltip(move |_, cx| {
                         cx.new(|_| {
                             Hint(if ok {
-                                "已找到 FFmpeg 与 ffprobe"
+                                "已找到 FFmpeg 与 ffprobe，点这里可以换一个"
                             } else {
-                                "未找到 FFmpeg：放到程序旁的 tools 文件夹，或加入 PATH"
+                                "未找到 FFmpeg，点这里选择它所在的文件夹"
                             })
                         })
                         .into()
                     })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.locate_tools(cx)))
                     .child(
                         div()
                             .size(px(8.))
@@ -1093,6 +1273,7 @@ impl Workbench {
             );
         }
         let can_edit = !busy && has_selection;
+        let any_done = self.jobs.iter().any(|j| j.state == State::Done);
         let grid_row = || div().flex().gap(px(4.));
         div()
             .w(px(330.))
@@ -1140,18 +1321,18 @@ impl Workbench {
                             .flex()
                             .gap(px(8.))
                             .child(
-                                button("add", "+ 添加文件", false, busy)
+                                button("add", "+ 添加文件", false, self.importing)
                                     .flex_1()
                                     .on_click_if(
-                                        !busy,
+                                        !self.importing,
                                         cx.listener(|this, _, _, cx| this.pick(false, false, cx)),
                                     ),
                             )
                             .child(
-                                button("folder", "+ 文件夹", false, busy)
+                                button("folder", "+ 文件夹", false, self.importing)
                                     .flex_1()
                                     .on_click_if(
-                                        !busy,
+                                        !self.importing,
                                         cx.listener(|this, _, _, cx| this.pick(true, false, cx)),
                                     ),
                             ),
@@ -1189,10 +1370,7 @@ impl Workbench {
                                         can_edit,
                                         cx.listener(|this, _, _, cx| this.duplicate_selected(cx)),
                                     ),
-                            ),
-                    )
-                    .child(
-                        grid_row()
+                            )
                             .child(
                                 text_button("retry", "重新排队", !can_edit)
                                     .flex_1()
@@ -1200,13 +1378,24 @@ impl Workbench {
                                         can_edit,
                                         cx.listener(|this, _, _, cx| this.requeue_selected(cx)),
                                     ),
-                            )
+                            ),
+                    )
+                    .child(
+                        grid_row()
                             .child(
                                 text_button("remove", "移除选中", !can_edit)
                                     .flex_1()
                                     .on_click_if(
                                         can_edit,
                                         cx.listener(|this, _, _, cx| this.remove(false, cx)),
+                                    ),
+                            )
+                            .child(
+                                text_button("clear-done", "清除已完成", busy || !any_done)
+                                    .flex_1()
+                                    .on_click_if(
+                                        !busy && any_done,
+                                        cx.listener(|this, _, _, cx| this.remove_finished(cx)),
                                     ),
                             )
                             .child(
@@ -1230,6 +1419,7 @@ impl Workbench {
             j.error.clear();
             j.output = None;
             j.output_count = 0;
+            j.output_size = 0;
             cx.notify();
         }
     }
@@ -1270,6 +1460,11 @@ impl Workbench {
             let compatible = match key {
                 "video_codec" => crate::settings::video_compatible(&self.settings.format, target),
                 "audio_codec" => crate::settings::audio_compatible(&self.settings.format, target),
+                "preset" => {
+                    let mut s = self.settings.clone();
+                    s.video_codec = self.fields["video_codec"].read(cx).content.to_string();
+                    crate::settings::preset_compatible(s.effective_video_codec(), target)
+                }
                 _ => true,
             };
             let unavailable = (key == "video_codec" || key == "audio_codec")
@@ -1441,6 +1636,7 @@ impl Workbench {
     }
     fn settings_panel(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.running;
+        let selected = self.jobs.iter().find(|j| Some(j.id) == self.selected);
         let video = self.settings.video();
         let audio = self.settings.audio();
         let mut formats = div().flex().flex_col().gap(px(8.));
@@ -1581,6 +1777,31 @@ impl Workbench {
                     ));
                 }
                 page = page.child(section("输出格式", formats));
+                if video && self.operation == 0 {
+                    let copying = ["video_codec", "audio_codec"]
+                        .iter()
+                        .all(|k| self.fields[k].read(cx).content.as_str() == "copy");
+                    let mut modes = div().flex().flex_wrap().gap(px(6.));
+                    for (codec, label) in [
+                        ("auto", "重新编码"),
+                        ("copy", "只换容器 · 不重新编码，最快且画质不变"),
+                    ] {
+                        let active = copying == (codec == "copy");
+                        modes = modes.child(
+                            chip(format!("mode-{codec}"), label, active, busy).on_click_if(
+                                !busy && !active,
+                                cx.listener(move |this, _, _, cx| {
+                                    for key in ["video_codec", "audio_codec"] {
+                                        this.fields[key]
+                                            .update(cx, |e, cx| e.set(codec.into(), cx));
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                    page = page.child(section("转换方式", modes));
+                }
                 if self.settings.image() {
                     let mut quality = div().flex().gap(px(6.));
                     for (i, label) in ["较小文件", "均衡", "高质量"].into_iter().enumerate()
@@ -1634,6 +1855,14 @@ impl Workbench {
                         );
                     }
                     page = page.child(sizes);
+                    if let Some(j) = selected
+                        && crate::encoder::trims_odd_edge(&self.settings, &j.info)
+                    {
+                        page = page.child(note(format!(
+                            "源画面 {} × {} 有奇数边长，这种编码只支持偶数，会裁掉最边上 1 个像素。",
+                            j.info.width, j.info.height
+                        )));
+                    }
                     let mut scaling = div().flex().gap(px(6.));
                     for (value, label) in [
                         ("fit", "等比留边"),
@@ -1682,6 +1911,32 @@ impl Workbench {
                     );
                 }
                 page = page.child(section("播放速度 · 音调保持", speed));
+                let mut parallel = div().flex().flex_wrap().gap(px(6.));
+                for n in [1_u8, 2, 4, 8] {
+                    parallel = parallel.child(
+                        chip(
+                            format!("parallel-{n}"),
+                            format!("{n} 个"),
+                            self.settings.parallel == n,
+                            busy,
+                        )
+                        .on_click_if(
+                            !busy,
+                            cx.listener(move |this, _, _, cx| {
+                                this.settings.parallel = n;
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                page = page.child(self.field(
+                    "name_suffix",
+                    "文件名后缀 · 例如 converted 得到 原名_converted",
+                ));
+                page = page.child(section("同时处理的文件数", parallel));
+                page = page.child(note(
+                    "视频一次 1 个通常就能用满处理器；批量转音频或图片时调高更快。",
+                ));
             }
             1 => {
                 if video {
@@ -1711,6 +1966,7 @@ impl Workbench {
                             ("crf", "质量 CRF / CQ"),
                             ("abr", "目标码率"),
                             ("cbr", "恒定码率 CBR"),
+                            ("size", "目标大小"),
                         ],
                         cx,
                     ));
@@ -1720,6 +1976,22 @@ impl Workbench {
                             ("crf", "CRF / CQ · 越小质量越高"),
                             ("frame_rate", "帧率 · 留空使用源值"),
                         ]));
+                    } else if rate_mode == "size" {
+                        page = page.child(self.field_row(&[
+                            ("target_size", "每个文件不超过 · MB"),
+                            ("frame_rate", "帧率 · 留空使用源值"),
+                        ]));
+                        page = page.child(self.choices(
+                            "target_size",
+                            &[
+                                ("10", "10 MB"),
+                                ("25", "25 MB"),
+                                ("50", "50 MB"),
+                                ("100", "100 MB"),
+                            ],
+                            cx,
+                        ));
+                        page = page.child(note(self.size_estimate(selected, cx)));
                     } else {
                         page = page.child(self.field_row(&[
                             ("video_bitrate", "目标视频码率 · kb/s"),
@@ -1728,19 +2000,21 @@ impl Workbench {
                     }
                     if rate_mode == "cbr" {
                         page = page.child(self.field("buffer_size", "码率缓冲区 · kb，可选"));
-                    } else if rate_mode != "crf" {
+                    } else if rate_mode == "abr" {
                         page = page.child(self.field_row(&[
                             ("maxrate", "峰值码率 · kb/s，可选"),
                             ("buffer_size", "码率缓冲区 · kb，可选"),
                         ]));
                     }
-                    page = page.child(div().flex().child(self.flag(
-                        "two-pass",
-                        "两遍编码（目标码率）",
-                        self.settings.two_pass,
-                        |s| s.two_pass = !s.two_pass,
-                        cx,
-                    )));
+                    if ["abr", "cbr"].contains(&rate_mode.as_str()) || self.settings.two_pass {
+                        page = page.child(div().flex().child(self.flag(
+                            "two-pass",
+                            "两遍编码（目标码率）",
+                            self.settings.two_pass,
+                            |s| s.two_pass = !s.two_pass,
+                            cx,
+                        )));
+                    }
                     page =
                         page.child(self.field_row(&[
                             ("preset", "编码速度预设"),
@@ -1783,6 +2057,51 @@ impl Workbench {
                 }
             }
             2 => {
+                if let Some(j) = selected.filter(|j| j.info.audio_tracks.len() > 1) {
+                    let mut tracks = div().flex().flex_wrap().gap(px(6.));
+                    for (i, label) in j.info.audio_tracks.iter().enumerate() {
+                        let i = i as u32;
+                        let active =
+                            !self.settings.all_audio_streams && self.settings.audio_stream == i;
+                        tracks = tracks.child(
+                            chip(
+                                format!("track-{i}"),
+                                format!("{} · {label}", i + 1),
+                                active,
+                                busy,
+                            )
+                            .on_click_if(
+                                !busy,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.settings.audio_stream = i;
+                                    this.settings.all_audio_streams = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                    page = page.child(section("使用哪条音轨", tracks));
+                } else if self.settings.audio_stream > 0 {
+                    page = page.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(note(format!(
+                                "当前固定使用第 {} 条音轨，没有这条音轨的文件会转换失败。",
+                                self.settings.audio_stream + 1
+                            )))
+                            .child(
+                                chip("track-reset".into(), "改回第一条", false, busy).on_click_if(
+                                    !busy,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.audio_stream = 0;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+                }
                 page = page.child(self.field("audio_codec", "音频编码器"));
                 page = page.child(self.choices(
                     "audio_codec",
@@ -1993,6 +2312,27 @@ impl Workbench {
                     );
                 }
                 page = page.child(section("字幕", modes));
+                if self.settings.subtitle_mode == "copy" {
+                    page = page.child(div().flex().child(self.flag(
+                        "all-subs",
+                        "保留全部内嵌字幕",
+                        self.settings.all_subtitles,
+                        |s| s.all_subtitles = !s.all_subtitles,
+                        cx,
+                    )));
+                }
+                if let Some(j) = selected.filter(|j| j.info.video) {
+                    let subs = &j.info.subtitles;
+                    page = page.child(note(if subs.is_empty() {
+                        "选中的文件没有内嵌字幕。".into()
+                    } else {
+                        let list = subs.iter().enumerate().map(|(i, c)| format!("{i} · {c}"));
+                        format!(
+                            "选中文件的内嵌字幕：{}",
+                            list.collect::<Vec<_>>().join("，")
+                        )
+                    }));
+                }
                 page = page.child(
                     div()
                         .flex()
@@ -2005,7 +2345,7 @@ impl Workbench {
                 );
                 page = page.child(self.field_row(&[
                     ("subtitle_stream", "内嵌字幕流序号 · 从 0 开始"),
-                    ("subtitle_encoding", "外部字幕字符编码"),
+                    ("subtitle_encoding", "外部字幕字符编码 · auto 自动识别"),
                 ]));
                 page = page.child(self.field_row(&[
                     ("subtitle_font", "字体名称"),
@@ -2055,7 +2395,13 @@ impl Workbench {
                             ))
                             .child(button("preset-load", "载入预设", false, busy).on_click(
                                 cx.listener(|this, _, _, cx| this.preset_action(false, cx)),
-                            )),
+                            ))
+                            .child(
+                                button("preset-delete", "删除预设", false, busy).on_click_if(
+                                    !busy,
+                                    cx.listener(|this, _, _, cx| this.delete_preset(cx)),
+                                ),
+                            ),
                     ));
                 if !self.presets.is_empty() {
                     let mut presets = div().flex().flex_wrap().gap(px(6.));
@@ -2198,7 +2544,6 @@ impl Workbench {
                 }
             }
         }
-        let selected = self.jobs.iter().find(|j| Some(j.id) == self.selected);
         let scope = match selected {
             Some(j) if j.settings.is_some() => "选中任务已固定参数，这里的修改不影响它",
             _ if (1..=3).contains(&self.operation) => "组合任务：按队列顺序处理所有未完成文件",
@@ -2281,7 +2626,40 @@ impl Workbench {
                 .text_color(rgb(TEXT_2))
                 .child("还没有文件。先在左侧添加媒体，再选择输出参数。"),
         });
+        if self.tools.is_none() {
+            header = header.child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(ERR_SOFT))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(ERR))
+                            .child("还没找到 FFmpeg，暂时不能转换。装好后点「重新检测」，或直接选择它所在的文件夹。"),
+                    )
+                    .child(button("tools-pick", "选择文件夹…", false, false).on_click(
+                        cx.listener(|this, _, _, cx| this.locate_tools(cx)),
+                    ))
+                    .child(button("tools-retry", "重新检测", false, false).on_click(
+                        cx.listener(|this, _, _, cx| match discover_tools() {
+                            Some(tools) => this.use_tools(tools, cx),
+                            None => {
+                                this.fail("仍然没有找到 ffmpeg 和 ffprobe");
+                                cx.notify();
+                            }
+                        }),
+                    )),
+            );
+        }
         if let Some(j) = selected.filter(|j| j.state == State::Failed) {
+            let error = j.error.clone();
             header = header.child(
                 div()
                     .id("job-error")
@@ -2297,7 +2675,23 @@ impl Workbench {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .mb(px(4.))
-                            .child("这个任务处理失败"),
+                            .flex()
+                            .justify_between()
+                            .child("这个任务处理失败")
+                            .child(
+                                div()
+                                    .id("copy-error")
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(rgb(INK)))
+                                    .child("复制原因")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            error.clone(),
+                                        ));
+                                        this.info("已复制失败原因");
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(j.error.clone()),
             );
@@ -2316,6 +2710,7 @@ impl Workbench {
             .gap(px(22.))
             .child(page);
         let ready = self.jobs.iter().filter(|j| j.state != State::Done).count();
+        let beside = self.settings.output_beside;
         let can_start = !self.running && !self.importing && ready > 0;
         let status = if self.message.is_empty() {
             if ready == 0 && self.jobs.is_empty() {
@@ -2364,7 +2759,7 @@ impl Workbench {
                                     .flex_1()
                                     .min_w_0()
                                     .child(self.fields["output"].clone())
-                                    .when(busy, |el| {
+                                    .when(busy || beside, |el| {
                                         el.opacity(0.5)
                                             .occlude()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2372,10 +2767,28 @@ impl Workbench {
                                             })
                                     }),
                             )
-                            .child(button("browse", "选择…", false, busy).on_click_if(
-                                !busy,
-                                cx.listener(|this, _, _, cx| this.pick(true, true, cx)),
-                            ))
+                            .child(
+                                chip(
+                                    "beside".into(),
+                                    format!("{}  放在源文件旁", if beside { "✓" } else { "○" }),
+                                    beside,
+                                    busy,
+                                )
+                                .h(px(36.))
+                                .on_click_if(
+                                    !busy,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.output_beside = !this.settings.output_beside;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button("browse", "选择…", false, busy || beside).on_click_if(
+                                    !busy && !beside,
+                                    cx.listener(|this, _, _, cx| this.pick(true, true, cx)),
+                                ),
+                            )
                             .child(
                                 button("open", "打开 ↗", false, false)
                                     .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
@@ -2413,7 +2826,17 @@ impl Workbench {
                                             )
                                             .child(
                                                 div().flex_shrink_0().text_color(rgb(MUTED)).child(
-                                                    format!("{:.0}%", self.progress() * 100.),
+                                                    match self.remaining() {
+                                                        Some(left) => format!(
+                                                            "{:.0}% · 约剩 {}",
+                                                            self.progress() * 100.,
+                                                            span(left)
+                                                        ),
+                                                        None => format!(
+                                                            "{:.0}%",
+                                                            self.progress() * 100.
+                                                        ),
+                                                    },
                                                 ),
                                             ),
                                     )
@@ -2628,6 +3051,12 @@ fn text_button(id: &'static str, label: &str, disabled: bool) -> Stateful<Div> {
         })
         .child(label.to_string())
 }
+fn note(text: impl Into<String>) -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}
 fn section(title: &str, content: Div) -> Div {
     div()
         .flex()
@@ -2754,6 +3183,29 @@ fn time(s: f64) -> String {
     } else {
         format!("{:02}:{:02}", s / 60, s % 60)
     }
+}
+/// A duration in words, e.g. `2 分 10 秒`.
+fn span(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} 秒"),
+        60..3600 => format!("{} 分 {} 秒", seconds / 60, seconds % 60),
+        _ => format!("{} 小时 {} 分", seconds / 3600, seconds / 60 % 60),
+    }
+}
+/// Seconds left at the average speed so far; nothing until there is enough to go by.
+fn remaining(elapsed: f32, progress: f32) -> Option<u64> {
+    (elapsed >= 2. && (0.02..1.).contains(&progress))
+        .then(|| (elapsed / progress * (1. - progress)).ceil() as u64)
+}
+fn tools_folder_path() -> PathBuf {
+    settings_path().with_file_name("ffmpeg-folder.txt")
+}
+/// The folder the user picked earlier, otherwise the usual places.
+fn discover_tools() -> Option<Tools> {
+    std::fs::read_to_string(tools_folder_path())
+        .ok()
+        .and_then(|folder| Tools::in_folder(Path::new(folder.trim())))
+        .or_else(Tools::discover)
 }
 fn settings_path() -> PathBuf {
     if let Some(root) = std::env::var_os("FW_CONFIG_DIR") {
@@ -3040,6 +3492,16 @@ mod tests {
         ] {
             assert_eq!(kind(Path::new(name)), expected, "{name}");
         }
+    }
+    #[::core::prelude::v1::test]
+    fn remaining_time_needs_a_little_history() {
+        assert_eq!(remaining(1., 0.5), None);
+        assert_eq!(remaining(10., 0.01), None);
+        assert_eq!(remaining(10., 1.), None);
+        assert_eq!(remaining(30., 0.25), Some(90));
+        assert_eq!(span(45), "45 秒");
+        assert_eq!(span(130), "2 分 10 秒");
+        assert_eq!(span(7500), "2 小时 5 分");
     }
     #[::core::prelude::v1::test]
     fn durations_show_hours_when_needed() {
