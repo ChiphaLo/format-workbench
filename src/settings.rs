@@ -68,6 +68,8 @@ pub struct Settings {
     pub video_codec: String,
     pub video_rate_mode: String,
     pub video_bitrate: u32,
+    /// Largest file in MB (10^6 bytes) for the `size` rate mode.
+    pub target_size: f64,
     pub crf: u8,
     pub maxrate: Option<u32>,
     pub buffer_size: Option<u32>,
@@ -86,6 +88,8 @@ pub struct Settings {
     pub audio_channels: u8,
     pub disable_audio: bool,
     pub all_audio_streams: bool,
+    /// Which source audio track to use (0 = first) unless all are kept.
+    pub audio_stream: u32,
     pub start: f64,
     pub end: Option<f64>,
     pub speed: f64,
@@ -114,6 +118,7 @@ pub struct Settings {
     pub subtitle_mode: String,
     pub subtitle_path: PathBuf,
     pub subtitle_stream: u32,
+    pub all_subtitles: bool,
     pub subtitle_encoding: String,
     pub subtitle_font: String,
     pub subtitle_size: u32,
@@ -129,6 +134,12 @@ pub struct Settings {
     pub metadata_author: String,
     pub metadata_comment: String,
     pub output_dir: PathBuf,
+    /// Write next to each source file instead of into `output_dir`.
+    pub output_beside: bool,
+    /// Added to converted file names as `name_suffix.ext`; empty keeps the source name.
+    pub name_suffix: String,
+    /// Files converted at the same time.
+    pub parallel: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -141,6 +152,7 @@ impl Default for Settings {
             video_codec: "auto".into(),
             video_rate_mode: "crf".into(),
             video_bitrate: 4000,
+            target_size: 25.,
             crf: 23,
             maxrate: None,
             buffer_size: None,
@@ -159,6 +171,7 @@ impl Default for Settings {
             audio_channels: 0,
             disable_audio: false,
             all_audio_streams: false,
+            audio_stream: 0,
             start: 0.,
             end: None,
             speed: 1.,
@@ -187,7 +200,8 @@ impl Default for Settings {
             subtitle_mode: "none".into(),
             subtitle_path: PathBuf::new(),
             subtitle_stream: 0,
-            subtitle_encoding: "UTF-8".into(),
+            all_subtitles: false,
+            subtitle_encoding: "auto".into(),
             subtitle_font: "Microsoft YaHei".into(),
             subtitle_size: 24,
             subtitle_color: "FFFFFF".into(),
@@ -205,6 +219,9 @@ impl Default for Settings {
                 .ok()
                 .and_then(|p| p.parent().map(|p| p.join("Converted")))
                 .unwrap_or_else(|| "Converted".into()),
+            output_beside: false,
+            name_suffix: "converted".into(),
+            parallel: 1,
         }
     }
 }
@@ -295,7 +312,62 @@ impl Settings {
             || self.audio_channels > 0
             || self.audio_sample_rate > 0
     }
+    /// Turns the `size` mode into the average bitrate that fits `target_size` for this duration.
+    /// Other modes are returned unchanged.
+    /// `sensible` caps it so that a file already below the target does not grow.
+    pub fn with_size_budget(
+        &self,
+        duration: f64,
+        audio_tracks: usize,
+        sensible: f64,
+    ) -> Result<Settings> {
+        let mut s = self.clone();
+        if s.video_rate_mode != "size" || !s.video() {
+            return Ok(s);
+        }
+        if duration <= 0. {
+            bail!("无法确定媒体时长，不能按目标大小压缩");
+        }
+        let audio = if s.disable_audio {
+            0.
+        } else if ["flac", "alac"].contains(&s.effective_audio_codec())
+            || s.effective_audio_codec().starts_with("pcm_")
+        {
+            bail!("按目标大小压缩时，音频请选 AAC、MP3 或 Opus 等有损编码");
+        } else {
+            s.bitrate as f64 * audio_tracks as f64
+        };
+        // 3% is left for the container and the encoder's rate control.
+        let total = s.target_size * 8000. * 0.97 / duration;
+        let video = total - audio;
+        if video < 40. {
+            bail!(
+                "目标 {} MB 对 {:.0} 秒的视频太小，至少约 {:.1} MB；可以缩短选段或降低音频码率",
+                crate::encoder::number(s.target_size),
+                duration,
+                ((40. + audio) * duration / 8000. / 0.97 * 10.).ceil() / 10.
+            );
+        }
+        s.video_bitrate = video.min(sensible).clamp(40., 200_000.) as u32;
+        s.video_rate_mode = "abr".into();
+        s.maxrate = None;
+        s.buffer_size = None;
+        s.two_pass = two_pass_codec(s.effective_video_codec());
+        Ok(s)
+    }
     pub fn validate(&self) -> Result<()> {
+        if !(1..=8).contains(&self.parallel) {
+            bail!("同时处理的文件数范围为 1–8");
+        }
+        if self.name_suffix.chars().count() > 64
+            || self
+                .name_suffix
+                .chars()
+                .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+            || self.name_suffix.ends_with(['.', ' '])
+        {
+            bail!("文件名后缀最多 64 个字，不能含 \\ / : * ? \" < > |，也不能以点或空格结尾");
+        }
         if !FORMATS.contains(&self.format.as_str()) {
             bail!("不支持的输出容器 {}", self.format);
         }
@@ -375,10 +447,24 @@ impl Settings {
                     bail!("视频流复制不能同时缩放、变速、加滤镜、改帧率或两遍编码");
                 }
             } else {
-                if !["crf", "abr", "bitrate", "cbr"].contains(&self.video_rate_mode.as_str()) {
+                if self.video_rate_mode == "size" {
+                    if !self.target_size.is_finite()
+                        || !(0.1..=100_000.).contains(&self.target_size)
+                    {
+                        bail!("目标大小范围为 0.1–100000 MB");
+                    }
+                    if !self.disable_audio && self.effective_audio_codec() == "copy" {
+                        bail!("按目标大小压缩需要重新编码音频，不能选流复制");
+                    }
+                }
+                if !["crf", "abr", "bitrate", "cbr", "size"]
+                    .contains(&self.video_rate_mode.as_str())
+                {
                     bail!("码率控制模式无效");
                 }
-                if self.video_rate_mode != "crf" && !(16..=200000).contains(&self.video_bitrate) {
+                if !["crf", "size"].contains(&self.video_rate_mode.as_str())
+                    && !(16..=200000).contains(&self.video_bitrate)
+                {
                     bail!("视频码率范围为 16–200000 kb/s");
                 }
                 let max_crf = if c.starts_with("libvpx") || c.contains("av1") {
@@ -392,18 +478,7 @@ impl Settings {
                 if self.video_rate_mode == "crf" && !quality_codec(c) {
                     bail!("{c} 不支持 CRF/CQ；请选择目标码率");
                 }
-                if self.two_pass
-                    && (self.video_rate_mode == "crf"
-                        || ![
-                            "libx264",
-                            "libx265",
-                            "libvpx-vp9",
-                            "libvpx",
-                            "mpeg4",
-                            "mpeg2video",
-                        ]
-                        .contains(&c))
-                {
+                if self.two_pass && (self.video_rate_mode == "crf" || !two_pass_codec(c)) {
                     bail!("两遍编码需使用 x264/x265/VP8/VP9/MPEG 的目标码率模式");
                 }
                 if self
@@ -448,24 +523,7 @@ impl Settings {
                     bail!("YUV420 视频宽高必须为偶数；不会悄悄修改自定义尺寸");
                 }
                 if self.preset != "auto" {
-                    let cpu = [
-                        "ultrafast",
-                        "superfast",
-                        "veryfast",
-                        "faster",
-                        "fast",
-                        "medium",
-                        "slow",
-                        "slower",
-                        "veryslow",
-                        "placebo",
-                    ];
-                    if !((c == "libx264" || c == "libx265") && cpu.contains(&self.preset.as_str())
-                        || c.ends_with("_nvenc")
-                            && ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
-                                .contains(&self.preset.as_str())
-                        || c == "libsvtav1" && self.preset.parse::<u8>().is_ok_and(|v| v <= 13))
-                    {
+                    if !preset_compatible(c, &self.preset) {
                         bail!(
                             "预设 {} 不适用于 {c}；请使用 auto 或相应编码器预设",
                             self.preset
@@ -566,8 +624,16 @@ impl Settings {
                 {
                     bail!("字体名称含不支持的标点");
                 }
-                if !["UTF-8", "UTF-16", "GB18030", "GBK", "BIG5", "WINDOWS-1252"]
-                    .contains(&self.subtitle_encoding.as_str())
+                if ![
+                    "auto",
+                    "UTF-8",
+                    "UTF-16",
+                    "GB18030",
+                    "GBK",
+                    "BIG5",
+                    "WINDOWS-1252",
+                ]
+                .contains(&self.subtitle_encoding.as_str())
                 {
                     bail!("字幕字符编码无效");
                 }
@@ -575,6 +641,35 @@ impl Settings {
         }
         Ok(())
     }
+}
+pub fn preset_compatible(c: &str, preset: &str) -> bool {
+    const CPU: &[&str] = &[
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    ];
+    preset == "auto"
+        || (c == "libx264" || c == "libx265") && CPU.contains(&preset)
+        || c.ends_with("_nvenc") && ["p1", "p2", "p3", "p4", "p5", "p6", "p7"].contains(&preset)
+        || c == "libsvtav1" && preset.parse::<u8>().is_ok_and(|v| v <= 13)
+}
+pub fn two_pass_codec(c: &str) -> bool {
+    [
+        "libx264",
+        "libx265",
+        "libvpx-vp9",
+        "libvpx",
+        "mpeg4",
+        "mpeg2video",
+    ]
+    .contains(&c)
 }
 pub fn quality_codec(c: &str) -> bool {
     c.starts_with("libx26")
@@ -633,6 +728,34 @@ pub fn audio_compatible(f: &str, c: &str) -> bool {
         "ac3" => ["ac3", "eac3"].contains(&c),
         _ => false,
     }
+}
+/// Guesses the encoding of a subtitle file: a byte-order mark or valid UTF-8 is certain, anything
+/// else is almost always GBK/GB18030 for the Chinese subtitles this app is used with.
+pub fn detect_subtitle_encoding(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        "UTF-16"
+    } else if std::str::from_utf8(bytes).is_ok() {
+        "UTF-8"
+    } else {
+        "GB18030"
+    }
+}
+/// Decodes UTF-16 text by its byte-order mark; little endian when there is none.
+pub fn utf16_text(bytes: &[u8]) -> String {
+    let big = bytes.starts_with(&[0xfe, 0xff]);
+    let units = bytes
+        .chunks_exact(2)
+        .map(|b| {
+            if big {
+                u16::from_be_bytes([b[0], b[1]])
+            } else {
+                u16::from_le_bytes([b[0], b[1]])
+            }
+        })
+        .collect::<Vec<_>>();
+    String::from_utf16_lossy(&units)
+        .trim_start_matches('\u{feff}')
+        .to_owned()
 }
 /// Seconds (`90`, `12.5`) or `分:秒` / `时:分:秒`. Only the last part may have a fraction, and
 /// every part after the first must be below 60, so `1:75` and `1.5:30` are rejected.
@@ -785,6 +908,73 @@ mod tests {
         for bad in ["A=B", "Arial,Bold", "a:b", "x;y", "[x]", "it's"] {
             assert!(burn(bad).validate().is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn size_budget_becomes_a_bitrate() {
+        let s = Settings {
+            video_rate_mode: "size".into(),
+            target_size: 10.,
+            ..Default::default()
+        };
+        assert!(s.validate().is_ok());
+        // 10 MB over 100 s = 800 kb/s, minus 3% and 192 kb/s of audio.
+        let fit = |d, tracks| s.with_size_budget(d, tracks, f64::INFINITY);
+        let fitted = fit(100., 1).unwrap();
+        assert_eq!(fitted.video_bitrate, 584);
+        assert!(fitted.two_pass && fitted.video_rate_mode == "abr");
+        assert!(fitted.validate().is_ok());
+        assert_eq!(fit(100., 0).unwrap().video_bitrate, 776);
+        // A 300 kb/s source is not blown up to fill 10 MB.
+        assert_eq!(
+            s.with_size_budget(100., 1, 300.).unwrap().video_bitrate,
+            300
+        );
+        let e = fit(3600., 1).unwrap_err().to_string();
+        assert!(e.contains("至少约 107.7 MB"), "{e}");
+        assert!(fit(0., 1).is_err());
+        let copy = Settings {
+            audio_codec: "copy".into(),
+            ..s.clone()
+        };
+        assert!(copy.validate().is_err());
+        // Hardware encoders have no real two-pass mode here.
+        let nvenc = Settings {
+            video_codec: "h264_nvenc".into(),
+            ..s
+        };
+        assert!(!nvenc.with_size_budget(100., 1, 9e9).unwrap().two_pass);
+        let quality = Settings::default();
+        assert_eq!(
+            quality
+                .with_size_budget(0., 1, 9e9)
+                .unwrap()
+                .video_rate_mode,
+            "crf"
+        );
+    }
+    #[test]
+    fn name_suffix_must_be_a_legal_file_name_part() {
+        let with = |v: &str| Settings {
+            name_suffix: v.into(),
+            ..Default::default()
+        };
+        for good in ["", "converted", "小图 1080p", "v1.2"] {
+            assert!(with(good).validate().is_ok(), "{good}");
+        }
+        for bad in ["a/b", "..\\x", "a:b", "x?", "end.", "end "] {
+            assert!(with(bad).validate().is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn subtitle_encoding_is_detected() {
+        assert_eq!(detect_subtitle_encoding("字幕".as_bytes()), "UTF-8");
+        assert_eq!(detect_subtitle_encoding(b"\xff\xfe1\0"), "UTF-16");
+        // "中文字幕" in GBK.
+        let gbk = b"\xd6\xd0\xce\xc4\xd7\xd6\xc4\xbb";
+        assert_eq!(detect_subtitle_encoding(gbk), "GB18030");
+        assert_eq!(utf16_text(b"\xff\xfe\x2d\x4e\x0a\x00"), "中\n");
+        assert_eq!(utf16_text(b"\xfe\xff\x4e\x2d"), "中");
+        assert_eq!(utf16_text(b"\x2d\x4e"), "中");
     }
     #[test]
     fn parse_colon_times() {

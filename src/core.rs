@@ -10,11 +10,24 @@ use std::{
 #[cfg(test)]
 use crate::settings::FORMATS;
 pub use crate::settings::Settings;
-pub const EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "ts", "mts", "mpg", "mpeg", "mp3",
-    "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "ac3", "png", "jpg", "jpeg", "webp",
-    "gif", "bmp", "tif", "tiff", "avif",
+/// Input extensions by kind; the queue filter and icons use the same lists.
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "f4v", "m4v", "ts", "mts", "m2ts", "mpg",
+    "mpeg", "vob", "3gp", "3g2", "ogv", "asf", "rm", "rmvb", "mxf", "dv",
 ];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "m4a", "m4b", "m4r", "aac", "wav", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff",
+    "ac3", "eac3", "dts", "mka", "ape", "wv", "tta", "amr", "caf",
+];
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "tif", "tiff", "avif", "ico",
+];
+fn supported(extension: &str) -> bool {
+    let e = extension.to_lowercase();
+    [VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS]
+        .iter()
+        .any(|list| list.contains(&e.as_str()))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -30,6 +43,59 @@ pub struct MediaInfo {
     pub audio_streams: usize,
     pub sample_rate: u32,
     pub channels: u8,
+    /// The picture can carry transparency (GIF, PNG, WebP…).
+    pub alpha: bool,
+    /// Codec name of every embedded subtitle stream, in stream order.
+    pub subtitles: Vec<String>,
+    /// One short description per audio stream, e.g. `jpn · aac · 6 声道`.
+    pub audio_tracks: Vec<String>,
+    /// Position of the embedded cover picture among the video streams.
+    pub cover: Option<usize>,
+}
+fn describe_track(s: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    for key in ["language", "title"] {
+        if let Some(v) = s["tags"][key]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "und")
+        {
+            parts.push(v.chars().take(24).collect());
+        }
+    }
+    parts.push(s["codec_name"].as_str().unwrap_or("?").to_string());
+    if let Some(channels) = s["channels"].as_u64() {
+        parts.push(format!("{channels} 声道"));
+    }
+    parts.join(" · ")
+}
+impl MediaInfo {
+    /// Bitrate (kb/s) above which re-encoding this file only wastes space: that of the source,
+    /// doubled when it uses a clearly more efficient codec than the output.
+    pub fn sensible_bitrate(&self, s: &Settings) -> f64 {
+        if self.duration <= 0. || self.size == 0 {
+            return f64::INFINITY;
+        }
+        let efficient = |c: &str| ["hevc", "265", "av1", "vp9"].iter().any(|v| c.contains(v));
+        let doubled = efficient(&self.video_codec) && !efficient(s.effective_video_codec());
+        self.size as f64 * 8e-3 / self.duration * if doubled { 2. } else { 1. }
+    }
+}
+fn has_alpha(pix_fmt: &str) -> bool {
+    [
+        "rgba", "bgra", "argb", "abgr", "yuva", "gbrap", "ya8", "ya16", "pal8",
+    ]
+    .iter()
+    .any(|p| pix_fmt.starts_with(p))
+}
+/// Quarter-turn rotation stored next to the stream (phones record portrait clips this way).
+/// FFmpeg applies it while decoding, so width and height must be read as the viewer sees them.
+fn turned_sideways(stream: &serde_json::Value) -> bool {
+    stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["rotation"].as_f64())
+        .any(|r| (r.abs() % 180. - 90.).abs() < 1.)
 }
 #[derive(Clone, Debug)]
 pub struct Tools {
@@ -50,6 +116,18 @@ impl Tools {
             .or_else(|| probe.is_file().then_some(probe))
             .or_else(|| find_tool("ffprobe"))?;
         Some(Self { ffmpeg, ffprobe })
+    }
+    /// FFmpeg and ffprobe in a folder the user picked, or in its `bin` (the layout of the
+    /// official archives).
+    pub fn in_folder(folder: &Path) -> Option<Self> {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        [folder.to_path_buf(), folder.join("bin")]
+            .into_iter()
+            .map(|p| Self {
+                ffmpeg: p.join(format!("ffmpeg{suffix}")),
+                ffprobe: p.join(format!("ffprobe{suffix}")),
+            })
+            .find(|t| t.ffmpeg.is_file() && t.ffprobe.is_file())
     }
     pub fn probe(&self, path: &Path) -> Result<MediaInfo> {
         let output = hidden(&self.ffprobe)
@@ -75,7 +153,14 @@ impl Tools {
                 .unwrap_or(0.),
             ..Default::default()
         };
+        let mut pictures = 0;
         for s in v["streams"].as_array().into_iter().flatten() {
+            if s["codec_type"] == "video" {
+                if s["disposition"]["attached_pic"].as_u64() == Some(1) && info.cover.is_none() {
+                    info.cover = Some(pictures);
+                }
+                pictures += 1;
+            }
             match s["codec_type"].as_str() {
                 Some("video")
                     if !info.video && s["disposition"]["attached_pic"].as_u64() != Some(1) =>
@@ -83,6 +168,10 @@ impl Tools {
                     info.video = true;
                     info.width = s["width"].as_u64().unwrap_or(0);
                     info.height = s["height"].as_u64().unwrap_or(0);
+                    if turned_sideways(s) {
+                        std::mem::swap(&mut info.width, &mut info.height);
+                    }
+                    info.alpha = has_alpha(s["pix_fmt"].as_str().unwrap_or(""));
                     info.video_codec = s["codec_name"].as_str().unwrap_or("").into();
                     info.frame_rate = parse_ratio(
                         s["avg_frame_rate"]
@@ -94,6 +183,7 @@ impl Tools {
                 Some("audio") => {
                     info.audio = true;
                     info.audio_streams += 1;
+                    info.audio_tracks.push(describe_track(s));
                     if info.audio_codec.is_empty() {
                         info.audio_codec = s["codec_name"].as_str().unwrap_or("").into();
                         info.sample_rate = s["sample_rate"]
@@ -103,6 +193,9 @@ impl Tools {
                         info.channels = s["channels"].as_u64().unwrap_or(0) as u8;
                     }
                 }
+                Some("subtitle") => info
+                    .subtitles
+                    .push(s["codec_name"].as_str().unwrap_or("").into()),
                 _ => {}
             }
         }
@@ -184,6 +277,22 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| dirs.into_iter().map(|p| p.join(&exe)).find(|p| p.is_file()))
+        .map(behind_shim)
+}
+/// Chocolatey and Scoop put small launchers on PATH. Stopping a launcher leaves the real FFmpeg
+/// running, so use the program it points to when it is where these tools install it.
+fn behind_shim(found: PathBuf) -> PathBuf {
+    let real = || {
+        let (folder, exe) = (found.parent()?, found.file_name()?);
+        let base = folder.parent()?;
+        let bin = match folder.file_name()?.to_str()?.to_lowercase().as_str() {
+            "bin" if base.join("lib/ffmpeg").is_dir() => base.join("lib/ffmpeg/tools/ffmpeg/bin"),
+            "shims" => base.join("apps/ffmpeg/current/bin"),
+            _ => return None,
+        };
+        Some(bin.join(exe)).filter(|p| p.is_file())
+    };
+    real().unwrap_or(found)
 }
 pub fn hidden(exe: &Path) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -217,7 +326,7 @@ pub fn collect_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         } else if p.is_file()
             && p.extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| EXTENSIONS.contains(&s.to_lowercase().as_str()))
+                .is_some_and(supported)
         {
             if let Ok(p) = fs::canonicalize(p) {
                 if seen.insert(p.clone()) {
@@ -260,7 +369,14 @@ pub fn run_batch(
         .into_iter()
         .map(|(id, p)| (id, p, settings.clone()))
         .collect();
-    crate::workflow::run(tools, jobs, crate::workflow::Operation::Convert, cancel, tx);
+    crate::workflow::run(
+        tools,
+        jobs,
+        crate::workflow::Operation::Convert,
+        1,
+        cancel,
+        tx,
+    );
 }
 fn parse_ratio(s: &str) -> f64 {
     let mut p = s.split('/');
@@ -303,6 +419,38 @@ mod tests {
             collect_files(vec![picked.clone()]),
             vec![canon(media.join("b.mp3"))]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn ffmpeg_is_found_in_a_chosen_folder_and_behind_launchers() {
+        let root = std::env::temp_dir().join(format!("fw-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let (ffmpeg, ffprobe) = (format!("ffmpeg{suffix}"), format!("ffprobe{suffix}"));
+        let put = |folder: PathBuf, name: &str| {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(name), b"x").unwrap();
+            folder.join(name)
+        };
+        put(root.join("release/bin"), &ffmpeg);
+        assert!(
+            Tools::in_folder(&root.join("release")).is_none(),
+            "ffprobe missing"
+        );
+        put(root.join("release/bin"), &ffprobe);
+        for folder in ["release", "release/bin"] {
+            let tools = Tools::in_folder(&root.join(folder)).unwrap();
+            assert_eq!(tools.ffprobe, root.join("release/bin").join(&ffprobe));
+        }
+        for (launcher, real) in [
+            ("choco/bin", "choco/lib/ffmpeg/tools/ffmpeg/bin"),
+            ("scoop/shims", "scoop/apps/ffmpeg/current/bin"),
+        ] {
+            let real = put(root.join(real), &ffmpeg);
+            assert_eq!(behind_shim(put(root.join(launcher), &ffmpeg)), real);
+        }
+        let plain = root.join("release/bin").join(&ffmpeg);
+        assert_eq!(behind_shim(plain.clone()), plain);
         let _ = fs::remove_dir_all(root);
     }
     #[test]
