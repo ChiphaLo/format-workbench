@@ -54,4 +54,5 @@ GUI 交互改版（PR #1）和审阅遗留项修复之后，以下内容已验�
 
 - Linux（Rust 1.100.1，FFmpeg 6.1.1）：58 项单测通过，`--self-test` 通过；在虚拟桌面上实际操作过队列、目标大小、只换容器、输出到源文件旁、预设保存与删除、缺少 FFmpeg 的提示、转换途中关窗口。
 - 文件选择对话框、拖放、转换途中添加文件没有在界面上实测。
-- Windows：`.github/workflows/ci.yml` 会在 GitHub 的 Windows 机器上构建、跑单测和自检、启动窗口并截图。结果以仓库的 Actions 页面为准；在它跑完之前，这一版不能算在 Windows 上验证过。
+- Windows（GitHub 的 windows-latest 机器，MSVC，FFmpeg 9.1）：发布构建成功，57 项单测通过（另 1 项只适用于 Unix），`--self-test` 通过；发布版能启动窗口并画出界面。由 `.github/workflows/ci.yml` 每次推送时重跑，结果以 Actions 页面为准。
+- Windows 上没有人工操作过界面；那台机器没有独立显卡，NVENC/QSV/AMF 这次没有重测。

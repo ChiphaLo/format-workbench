@@ -25,7 +25,24 @@ try {
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $bmp.Save((Join-Path $Out 'window.png'))
+    # 只有窗口标题不算画出来了：确认画面里真有界面的几种底色。
+    $want = @{ 'FF171717' = 0; 'FFFFFFFF' = 0; 'FFF5F5F5' = 0 }
+    $colors = @{}
+    $total = 0
+    for ($y = 0; $y -lt $b.Height; $y += 3) {
+        for ($x = 0; $x -lt $b.Width; $x += 3) {
+            $c = $bmp.GetPixel($x, $y).Name.ToUpper()
+            $colors[$c] = 1
+            if ($want.ContainsKey($c)) { $want[$c]++ }
+            $total++
+        }
+    }
     $g.Dispose(); $bmp.Dispose()
+    $share = $want.GetEnumerator() | Sort-Object Name | ForEach-Object { '{0} {1:P1}' -f $_.Name, ($_.Value / $total) }
+    Write-Host "Screen $($b.Width)x$($b.Height), $($colors.Count) colours: $($share -join ', ')"
+    foreach ($k in $want.Keys) {
+        if ($want[$k] -lt $total * 0.005) { throw "window looks blank: colour $k is missing" }
+    }
 } finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 }
