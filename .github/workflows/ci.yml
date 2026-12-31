@@ -21,7 +21,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      # 本仓库使用 SHA-256 对象格式，actions/checkout@v4 会按 SHA-1 建库而取不到提交。
+      - name: 取代码
+        shell: bash
+        run: |
+          git clone --no-checkout --depth 1 "https://github.com/$GITHUB_REPOSITORY" .
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
       - name: 安装 Rust
         run: |
           rustup toolchain install $env:RUST_VERSION --profile minimal
@@ -66,7 +72,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      # 本仓库使用 SHA-256 对象格式，actions/checkout@v4 会按 SHA-1 建库而取不到提交。
+      - name: 取代码
+        shell: bash
+        run: |
+          git clone --no-checkout --depth 1 "https://github.com/$GITHUB_REPOSITORY" .
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
       - name: 安装依赖
         run: |
           sudo apt-get update
