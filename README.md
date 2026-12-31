@@ -43,7 +43,7 @@ Windows 可以直接下载 [0.1.0 发布版](https://github.com/ChiphaLo/format-
 
 程序会在自身目录、旁边的 `tools` 文件夹、PATH、Scoop 和 Chocolatey 里找 FFmpeg。找不到时顶部会提示，可以直接选它所在的文件夹。
 
-Linux 上可以用 `cargo run --release` 运行，构建需要 `libxkbcommon-dev` 和 `libxkbcommon-x11-dev`。
+Linux 上可以用 `cargo run --release` 运行，构建需要 `libxkbcommon-dev`、`libxkbcommon-x11-dev` 和 `libfontconfig-dev`。
 
 ## 一次转换经过哪些步骤
 

@@ -85,6 +85,13 @@ fn output_settings(root: &Path, case: &str) -> Settings {
         ..Default::default()
     }
 }
+/// The error text of a case that is supposed to fail.
+fn failure(result: Result<PathBuf>, case: &str) -> Result<String> {
+    match result {
+        Ok(p) => bail!("{case} should fail, got {}", p.display()),
+        Err(e) => Ok(e.to_string()),
+    }
+}
 /// A single pixel as RGB, decoded by FFmpeg.
 fn pixel(tools: &Tools, p: &Path, x: u32, y: u32) -> Result<[u8; 3]> {
     let out = core::hidden(&tools.ffmpeg)
@@ -329,13 +336,17 @@ fn real_world_sources(tools: &Tools, root: &Path, source: &Path) -> Result<()> {
     println!("PASS two-pass from a Matroska source");
     let mut s = with("copy-mismatch", "mp4");
     s.video_codec = "copy".into();
-    let e = one(&odd, s).unwrap_err().to_string();
+    // No FFmpeg version puts WMV2 into MP4 (FFV1, for one, is accepted by newer ones).
+    let wmv = dir.join("wmv2.avi");
+    let args = "-f lavfi -i testsrc2=size=320x180:rate=10 -t 0.5 -c:v wmv2";
+    generate(tools, &args.split(' ').collect::<Vec<_>>(), &wmv)?;
+    let e = failure(one(&wmv, s), "WMV2 copied into MP4")?;
     ensure!(e.contains("可以改选 MKV"), "container advice: {e}");
     let mut s = with("too-small", "mp4");
     s.video_rate_mode = "size".into();
     s.target_size = 0.1;
     s.bitrate = 384;
-    let e = one(source, s).unwrap_err().to_string();
+    let e = failure(one(source, s), "0.1 MB target")?;
     ensure!(e.contains("至少约"), "too small a target: {e}");
 
     let batch = (0..5)

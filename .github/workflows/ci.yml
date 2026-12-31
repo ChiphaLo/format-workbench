@@ -46,6 +46,7 @@ jobs:
       - name: 单元测试
         run: cargo test --locked
       - name: 发布构建
+        id: build
         run: ./build.ps1
       - name: 转换自检
         run: |
@@ -55,6 +56,7 @@ jobs:
           Get-Content self-test.log, self-test.err -Encoding utf8
           if ($p.ExitCode -ne 0) { throw "self-test exit code $($p.ExitCode)" }
       - name: 启动界面并截图
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./tools/gui-smoke.ps1 -Out gui-smoke
       - uses: actions/upload-artifact@v4
         if: always()
@@ -82,7 +84,7 @@ jobs:
       - name: 安装依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libxkbcommon-dev libxkbcommon-x11-dev
+          sudo apt-get install -y ffmpeg libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
           rustup default "$RUST_VERSION"
       - uses: actions/cache@v4
